@@ -1,9 +1,10 @@
+import { GestureGuide, tuning, type Tuning, type GuideKind } from './GestureGuide';
 import { GlassesMotion, codeOf, explain, usable, type Step } from './MotionCheck';
 import { storage, timers, type IMUEvent, type IMUComponent, type SensorAxes } from 'rapp';
 
 type Vec = number[];
 type Gesture = 'up' | 'nod' | 'left' | 'right' | 'previous' | 'next';
-type Profile = { flat: Vec; up: Vec; left: number; frame: string };
+type Profile = Tuning & { flat: Vec; up: Vec; left: number; frame: string };
 const key = 'headProfile.v1';
 const dot = (a: Vec, b: Vec) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
 const cross=(a:Vec,b:Vec)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
@@ -44,6 +45,48 @@ export class HeadControl {
   private tiltSince=0;
   private levelSince=0;
   private tiltReady=false;
+  private fine?:GestureGuide;
+  private settings:Tuning={};
+  private rollZero=0;
+  private levelAnchor=0;
+  get adjusting(){return this.fine?.kind;}
+  private get rightSetting(){
+    const setting=this.settings.right;
+    return setting?.reverse===this.reverse?setting:undefined;
+  }
+  get limits(){
+    return '右歪 '+(this.rightSetting?.threshold??8)+'° · 点头 '+(this.settings.nod??7)+'°';
+  }
+  startGuide(kind:GuideKind) {
+    if(!this.profile || this.calibrating || this.trial)return;
+    this.review(false);
+    this.fine=new GestureGuide(kind,this.reverse,(text,force)=>this.show(text,force));
+    this.calibrating=true;
+    this.guide('校准'+this.fine.name+' · 不录音，不发送');
+    this.show('1/3 自然平视\n保持半秒',true);
+    this.watchdog=timers.setInterval(()=>{
+      if(this.fine && Date.now()-this.last>2500)this.show('等待眼镜传感器数据\n可取消后重试',true);
+    },1000);
+  }
+  endGuide(update?:Tuning) {
+    if(!this.fine||!this.profile)return;
+    const name=this.fine.name;
+    this.fine=undefined;this.calibrating=false;
+    timers.clearInterval(this.watchdog);this.watchdog=undefined;
+    this.review(false);this.armed=false;this.raised=0;this.ignoreUntil=Date.now()+500;
+    if(update) {
+      this.settings={...this.settings,...update};
+      this.profile={...this.profile,...update};
+      this.rollZero=this.rightSetting?.zero??0;
+      const saved=this.profile;
+      void storage.set(key,saved).catch(()=>{
+        if(saved===this.profile)this.prompt('保存失败 · 本次有效');
+      });
+    }
+    this.meter('');
+    this.describe();
+    this.prompt(update?name+'校准完成 · '+this.limits:'已取消校准 · 保留原设置');
+  }
   private down = 0;
   private neutral = 0;
   private last = 0;
@@ -81,6 +124,7 @@ export class HeadControl {
     this.version++;
     timers.clearInterval(this.watchdog);
     this.watchdog=undefined;
+    this.fine=undefined;this.settings={};this.rollZero=0;
     this.trial=this.centered=false;
     this.paintAt=this.centerSince=this.gyroAt=this.yawAngle=this.yawSign=this.speed=0;
     this.meter('');
@@ -137,6 +181,8 @@ export class HeadControl {
       else if (stored && stored.frame===this.frame && valid(stored.flat) && valid(stored.up) &&
                [0,-1,1].includes(stored.left) && dot(stored.flat,stored.up)<0.975 && dot(stored.flat,stored.up)>0.63) {
         this.profile = stored;
+        this.settings=tuning(stored);
+        this.rollZero=this.rightSetting?.zero??0;
         this.describe();
       } else this.fail('眼镜传感器已变化 · 请重新校准');
     } catch (e) { if(id===this.version)this.fail(explain(step,codeOf(e))); }
@@ -214,7 +260,7 @@ export class HeadControl {
     }
   }
 
-  get turning(){return this.calibrating && !!this.up;}
+  get turning(){return this.calibrating && !this.fine && !!this.up;}
   skipTurn(){if(this.turning)this.finish(0);}
   recenter() {
     if(!this.turning)return;
@@ -266,6 +312,7 @@ export class HeadControl {
   configure(nod:boolean,reverse:boolean) {
     this.nodOn=nod;
     this.reverse=reverse;
+    this.rollZero=this.rightSetting?.zero??0;
     this.resetNod();
     this.resetTilt();
     if(this.profile)this.describe();
@@ -279,11 +326,12 @@ export class HeadControl {
       return;
     }
     const drop=this.baseline-pitch;
+    const trigger=this.settings.nod??7;
     if(this.down) {
       const age=now-this.down;
       if(age>1350 || drop< -7 || drop>34){this.resetNod();return;}
-      if(drop>=5)this.dipSamples++;
-      if(drop<=3) {
+      if(drop>=Math.max(4,trigger*0.7))this.dipSamples++;
+      if(drop<=Math.min(3,trigger*0.45)) {
         const ok=age>=80 && (this.dipSamples>=2 || delta>=180);
         this.resetNod();
         if(ok)this.perform('nod');
@@ -294,32 +342,43 @@ export class HeadControl {
       this.baseline+=0.12*(pitch-this.baseline);
     } else if(now-this.neutral<120 || drop<0) {
       this.resetNod();
-    } else if(drop>=6.95 && now-this.reviewAt>=240) {
+    } else if(drop>=trigger-0.05 && now-this.reviewAt>=240) {
       this.down=now;this.dipSamples=1;
     }
   }
   private detectTilt(pitch:number,roll:number,now:number) {
-    if(this.turnStart || now<this.ignoreUntil || (this.reviewAt && !this.trial) || Math.abs(pitch)>13) {
+    const setting=this.rightSetting;
+    const relative=roll-this.rollZero;
+    const magnitude=Math.abs(relative);
+    const right=relative<0;
+    const slope=Math.abs(pitch-(setting?.pitch??0));
+    if(this.turnStart || now<this.ignoreUntil || (this.reviewAt && !this.trial) || slope>13) {
       this.resetTilt();return;
     }
-    const magnitude=Math.abs(roll);
-    if(magnitude<5) {
+    if(magnitude<4.5) {
       this.tiltSince=this.tiltSide=0;
-      if(!this.levelSince)this.levelSince=now;
+      if(!this.levelSince || Math.abs(roll-this.levelAnchor)>1.2) {
+        this.levelSince=now;this.levelAnchor=roll;
+      }
       if(now-this.levelSince>=120)this.tiltReady=true;
+      // Only compensate small stable mounting offsets, never chase a held gesture.
+      if(!setting && now-this.levelSince>=200 && Math.abs(roll)<=4.1)this.rollZero=roll;
       return;
     }
     this.levelSince=0;
     if(!this.tiltReady)return;
-    if(magnitude<11.95 || magnitude>38 || magnitude<Math.abs(pitch)*1.45) {
+    const side=Math.sign(relative);
+    const threshold=right?(setting?.threshold??8):12;
+    const hysteresis=right && this.tiltSide===side?1.2:0;
+    if(magnitude<threshold-0.05-hysteresis || magnitude>38 ||
+       magnitude<(right?slope:slope*1.45)) {
       this.tiltSince=this.tiltSide=0;
       return;
     }
-    const side=Math.sign(roll);
     if(this.tiltSide!==side) {this.tiltSince=now;this.tiltSide=side;return;}
-    if(now-this.tiltSince>=300) {
+    if(now-this.tiltSince>=(right?200:300)) {
       this.resetTilt();
-      this.perform(side>0?'previous':'next');
+      this.perform(right?'next':'previous');
     }
   }
   private sample(a:SensorAxes) {
@@ -327,7 +386,7 @@ export class HeadControl {
     const now=Date.now(), raw=vector(a), n=length(raw);
     const reliable=n>=7.8 && n<=11.8;
     if (now-this.last>(this.calibrating?700:420) || now<this.last || !reliable) {
-      this.stable=undefined;
+      this.stable=undefined;this.fine?.reset();
       this.resetNod();this.resetTilt();this.raised=0;
       this.armed=false;
     }
@@ -337,7 +396,7 @@ export class HeadControl {
       return;
     }
     const v=normalize(raw);
-    if(this.calibrating){this.learn(v,now);return;}
+    if(this.calibrating && !this.fine){this.learn(v,now);return;}
     const p=this.profile;
     if(!p)return;
     const c=dot(p.flat,v);
@@ -347,10 +406,16 @@ export class HeadControl {
     // The plane spanned by level and raised gravity is the pitch plane.
     const polarity=(p.left || 1)*(this.reverse?-1:1);
     const roll=Math.atan2(dot(cross(axis,p.flat),v)*polarity,c)*180/Math.PI;
+    if(this.fine) {
+      const update=this.fine.sample(deg,roll,now);
+      if(update)this.endGuide(update);
+      return;
+    }
     if(this.trial) {
+      const lean=roll-this.rollZero;
       const turn=this.yaw ? '转头 '+(this.yawAngle*p.left>=0?'左':'右')+Math.abs(this.yawAngle).toFixed(1)+'°' : '转脸未启用';
       this.show((deg>=0?'抬头 ':'低头 ')+Math.abs(deg).toFixed(1)+'°  /  '+turn+'\n'+
-        (roll>=0?'左歪 ':'右歪 ')+Math.abs(roll).toFixed(1)+'° · 相对起始姿势');
+        (lean>=0?'左歪 ':'右歪 ')+Math.abs(lean).toFixed(1)+'° / '+(lean>=0?12:this.rightSetting?.threshold??8)+'° · 相对起始');
     }
     this.detectNod(deg,roll,now,delta);
     this.detectTilt(deg,roll,now);
@@ -365,6 +430,7 @@ export class HeadControl {
     this.stream?.input(event);
   }
   private gyro(g:IMUComponent) {
+    if(this.fine)return;
     if(g && g.accuracy!=='unreliable' && vector(g).every(Number.isFinite) && Number.isFinite(g.timestampUs)) {
       const now=Date.now();
       this.gyroAt=now;

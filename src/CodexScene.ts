@@ -124,6 +124,20 @@ async function changeGesture(nod:boolean) {
   finally {savingPrefs=false;}
 }
 const learnLabel = state('校准头控');
+const rightLabel=state('校准右歪');
+const downLabel=state('校准点头');
+const limitsLabel=state('右歪 8° · 点头 7°');
+function guideGesture(kind:'right'|'nod') {
+  if(head.adjusting===kind){head.endGuide();return;}
+  if(!prefsLoaded || !head.enabled || !lensMounted || !appContext.isSceneVisible('glasses')){
+    feedback('请先打开镜片并完成基础头控校准');return;
+  }
+  if(voiceThread || voiceBusy || submitting || learning || draft.get() || uncertain || newSource ||
+     transcript || countdown!==undefined || trial || savingPrefs) {
+    feedback('请先结束当前操作');return;
+  }
+  head.startGuide(kind);
+}
 const controlLabel = state('关闭头控');
 const angleText = state('');
 const angleHeight = state(0);
@@ -142,7 +156,7 @@ function testHead() {
   feedback(trial ? '试头控 · 仅显示动作，不录音不发送' : '已退出试用 · 单击说话');
 }
 const headInfo = state('30 秒休眠 · 首次使用请校准头控');
-const head = new HeadControl(s => headInfo.set(s), s => {feedback(s);armSleep();}, action => {
+const head = new HeadControl(s => {headInfo.set(s);limitsLabel.set(head.limits);}, s => {feedback(s);armSleep();}, action => {
   if (!lensMounted || !appContext.isSceneVisible('glasses') || learning || submitting || connecting || uncertain) return;
   if (trial) {
     interact();
@@ -175,7 +189,9 @@ const head = new HeadControl(s => headInfo.set(s), s => {feedback(s);armSleep();
 }, text=>{
   angleText.set(text);
   angleHeight.set(text?62:0);
-  learnLabel.set(text && head.calibrating?'取消校准':'校准头控');
+  learnLabel.set(text && head.calibrating && !head.adjusting?'取消校准':'校准头控');
+  rightLabel.set(head.adjusting==='right'?'取消右歪':'校准右歪');
+  downLabel.set(head.adjusting==='nod'?'取消点头':'校准点头');
   trialLabel.set(text && head.turning?'重新归零':trial?'结束试用':'试头控');
   controlLabel.set(text && head.turning?'跳过左右':'关闭头控');
   drawGlass();
@@ -493,7 +509,7 @@ function setPage(offset: number) {
 function drawGlass() {
   if(angleText.get()) {
     glassBody.set(angleText.get());
-    glassPage.set(head.turning?'3 / 3':trial?'试头控':'头控校准');
+    glassPage.set(head.adjusting==='right'?'右歪校准':head.adjusting==='nod'?'点头校准':head.turning?'3 / 3':trial?'试头控':'头控校准');
     return;
   }
   glassBody.set(compact && !transcript ? '' : display.get());
@@ -1119,6 +1135,7 @@ async function wheel(event: KeyEvent) {
     else if (['ok', 'enter', 'confirm', 'select', 'center', 'dpadcenter'].includes(key)) action = 2;
   }
   if (head.calibrating) {
+    if(head.adjusting){if(action===0)head.endGuide();return;}
     if (head.turning && action===2) head.recenter();
     else if(action===0) {head.stop();headInfo.set('请重新校准头控');feedback('已取消校准');}
     return;
@@ -1150,7 +1167,12 @@ function button(label: string | State<string>, width: number, action: () => void
   }).onClick(() => {
     if (motionCheck.busy) {status.set('正在检测眼镜传感器');return;}
     if (trial && label !== trialLabel && label !== tiltLabel && label !== nodLabel) {status.set('试头控中 · 请先点结束试用');return;}
-    if (head.calibrating && label!==learnLabel && label!==controlLabel && !(head.turning && label===trialLabel)) {status.set('请先完成头控校准');return;}
+    if(head.adjusting) {
+      if(label!==(head.adjusting==='right'?rightLabel:downLabel)) {status.set('请先完成或取消校准');return;}
+    } else if (head.calibrating && label!==learnLabel && label!==controlLabel && !(head.turning && label===trialLabel)) {status.set('请先完成头控校准');return;}
+    if ((label===rightLabel || label===downLabel) && (countdown!==undefined || draft.get() || voiceThread || voiceBusy)) {
+      status.set('请先结束当前操作');return;
+    }
     if (label !== sleepLabel) interact();
     if (countdown !== undefined && label!==nodLabel && label !== '发送' && label !== '前页' && label !== '后页') holdDraft();
     void Promise.resolve().then(action).catch(report);
@@ -1279,10 +1301,16 @@ export class MobileScene extends UIScene {
         button(nodLabel,142,()=>changeGesture(true)), Space(8),
         button(tiltLabel,148,()=>changeGesture(false)),
       ]),
+      Space(8),
+      Row({}, [
+        button(rightLabel,142,()=>guideGesture('right')), Space(8),
+        button(downLabel,148,()=>guideGesture('nod')),
+      ]),
+      line(limitsLabel, this.width, 28, 15, 1, true),
       line(headInfo, this.width, 42, 15, 2, true),
       line(angleText, this.width, angleHeight, 18, 2),
       Row({}, [
-        button('检测传感器',108,checkMotion), Space(8), line('0.2.7 · 不录音',145,44,14,1,true),
+        button('检测传感器',108,checkMotion), Space(8), line('0.2.8 · 不录音',145,44,14,1,true),
       ]),
       line(probeText,this.width,80,15,4,true),
       line(title, this.width, 54, 19, 2),

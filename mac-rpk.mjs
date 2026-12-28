@@ -20,4 +20,4 @@ if(/speechRecognition|voiceWatch|voiceId|手机录音中/.test(s))throw Error('r
 await writeFile(dest+'/src/CodexScene.ts',s)
 const run=(...args)=>execFileSync(process.execPath,[resolve('node_modules/@rayneo/rapp-pack/packer/cli.mjs'),...args],{cwd:dest,stdio:'inherit'})
 run('lint');run('check');run('build');run('verify','build/mac.rpk','--json')
-await copyFile(dest+'/build/mac.rpk','build/Codex-iO-Mac-0.2.7.rpk')
+await copyFile(dest+'/build/mac.rpk','build/Codex-iO-Mac-0.2.8.rpk')

@@ -28,6 +28,10 @@ export class HeadControl {
   private speed=0;
   private yawAngle=0;
   private yawSign=0;
+  private yawPeak=0;
+  private measuringRight=false;
+  private leftSign=0;
+  private leftThreshold?:number;
   private trial=false;
   private profile?: Profile;
   private frame = '';
@@ -55,21 +59,36 @@ export class HeadControl {
     const setting=this.settings.right;
     return setting?.reverse===this.reverse?setting:undefined;
   }
+  private get leftSetting(){
+    const setting=this.settings.leftTilt;
+    return setting?.reverse===this.reverse?setting:undefined;
+  }
+  private get tiltReference(){return this.rightSetting??this.leftSetting;}
+  private get upThreshold(){
+    const p=this.profile;
+    return p ? Math.asin(Math.max(0.19,Math.sin(angle(p.flat,p.up)*Math.PI/180)*0.60))*180/Math.PI : 11;
+  }
   get limits(){
-    return '右歪 '+(this.rightSetting?.threshold??8)+'° · 点头 '+(this.settings.nod??7)+'°';
+    if(!this.profile || this.calibrating)return '';
+    const yaw=this.yaw ?
+      '左转 '+(this.settings.leftTurn??21.8)+'° · 右转 '+(this.settings.rightTurn??21.8)+'°' : '转脸未启用';
+    return '抬头 '+this.upThreshold.toFixed(1)+'° · '+yaw+'\n左歪 '+(this.leftSetting?.threshold??12)+
+      '° · 右歪 '+(this.rightSetting?.threshold??8)+'° · 点头 '+(this.settings.nod??7)+'°';
   }
   private previous?: Profile;
   get canReuse(){return !!this.previous && !this.fine && !this.turning;}
   get progress(){
-    return this.fine?.kind==='right'?'4/5 右歪':this.fine?'5/5 点头':
-      this.turning?'3/5 转脸':this.flat?'2/5 抬头':'1/5 平视';
+    if(this.fine)return this.fine.kind==='leftTilt'?'5/7 左歪':this.fine.kind==='right'?'6/7 右歪':'7/7 点头';
+    if(this.turning)return this.measuringRight?'4/7 右转脸':'3/7 左转脸';
+    return this.flat?'2/7 抬头':'1/7 平视';
   }
   private startGuide(kind:GuideKind) {
     if(!this.profile || !this.calibrating)return;
     this.review(false);
     this.fine=new GestureGuide(kind,this.reverse,(text,force)=>this.show(text,force));
-    this.guide(this.progress+' · '+(kind==='right'?'右耳靠向右肩再回正':'自然低头再回正'));
-    this.show('自然平视 · 保持半秒\n准备'+this.fine.name,true);
+    this.guide(this.progress+' · '+this.fine.action+'再回正');
+    const skipped=kind==='leftTilt' && !this.hasGyro && !this.previous;
+    this.show((skipped?'无陀螺仪 · 已跳过转脸':'自然平视 · 保持半秒')+'\n准备'+this.fine.name,true);
   }
   retryStep() {
     if(!this.calibrating)return;
@@ -82,7 +101,7 @@ export class HeadControl {
   reuseBase() {
     if(!this.calibrating || !this.canReuse || !this.previous)return;
     this.profile={...this.previous};
-    this.startGuide('right');
+    this.startGuide('leftTilt');
   }
   cancel() {
     if(!this.calibrating)return;
@@ -96,13 +115,25 @@ export class HeadControl {
     this.complete(false);
   }
   skipStep() {
-    if(this.turning)this.finish(0);
+    if(this.turning)this.advanceTurn();
     else if(this.fine)this.advance();
   }
   private advance(update?:Tuning) {
     if(!this.fine||!this.profile)return;
-    if(update)this.profile={...this.profile,...update};
-    if(this.fine.kind==='right')this.startGuide('nod');
+    if(update) {
+      this.profile={...this.profile,...update};
+      // Both directions share a resting posture. A one-sided remeasurement
+      // updates the reference even when the opposite step is skipped.
+      const ref=update.leftTilt??update.right;
+      if(ref) {
+        for(const side of ['leftTilt','right'] as const) {
+          const setting=this.profile[side];
+          if(setting?.reverse===ref.reverse)this.profile[side]={...setting,zero:ref.zero,pitch:ref.pitch};
+        }
+      }
+    }
+    if(this.fine.kind==='leftTilt')this.startGuide('right');
+    else if(this.fine.kind==='right')this.startGuide('nod');
     else this.complete(true);
   }
   private complete(save:boolean) {
@@ -114,12 +145,12 @@ export class HeadControl {
     this.watchdog=undefined;
     this.paintAt=this.centerSince=this.yawAngle=this.yawSign=this.speed=0;
     this.settings=tuning(result);
-    this.rollZero=this.rightSetting?.zero??0;
+    this.rollZero=this.tiltReference?.zero??0;
     this.review(false);this.armed=false;this.raised=this.levelForUp=0;
     this.ignoreUntil=Date.now()+500;
     this.meter('');
     this.describe();
-    this.prompt(save?'已校准 · '+this.limits:'已取消校准 · 保留原设置');
+    this.prompt(save?'已校准 · 可点试头控验证':'已取消校准 · 保留原设置');
     if(save)void storage.set(key,result).catch(()=>{
       if(result===this.profile)this.prompt('保存失败 · 本次有效');
     });
@@ -162,6 +193,7 @@ export class HeadControl {
     timers.clearInterval(this.watchdog);
     this.watchdog=undefined;
     this.fine=this.previous=undefined;this.settings={};this.rollZero=0;
+    this.measuringRight=false;this.leftSign=this.yawPeak=0;this.leftThreshold=undefined;
     this.trial=this.centered=false;
     this.paintAt=this.centerSince=this.gyroAt=this.yawAngle=this.yawSign=this.speed=0;
     this.meter('');
@@ -208,7 +240,7 @@ export class HeadControl {
           if(id!==this.version || !this.calibrating)return;
           const age=Date.now()-(this.last||started);
           if(age>3000)this.show(stream.step==='DATA'?'等待加速度数据 · 暂停计时\n检查眼镜连接，或取消后重试':'等待传感器授权或连接\n请查看手机提示',true);
-          else if(this.turning && Date.now()-this.gyroAt>1500)this.show('陀螺仪暂无数据\n可在手机跳过左右校准',true);
+          else if(this.turning && Date.now()-this.gyroAt>1500)this.show('陀螺仪暂无数据\n可在手机跳过本步',true);
         },1000);
       }
       await stream.open();
@@ -216,12 +248,12 @@ export class HeadControl {
       this.frame=stream.frame;
       if(previous && previous.frame===this.frame)this.previous=previous;
       step='DATA';
-      if (learn) {this.guide('1/5 平视保持 1 秒');this.show('保持平视 · 等待第一帧数据',true);}
+      if (learn) {this.guide('1/7 平视保持 1 秒');this.show('保持平视 · 等待第一帧数据',true);}
       else if (stored && stored.frame===this.frame && valid(stored.flat) && valid(stored.up) &&
                [0,-1,1].includes(stored.left) && dot(stored.flat,stored.up)<0.975 && dot(stored.flat,stored.up)>0.63) {
         this.profile = stored;
         this.settings=tuning(stored);
-        this.rollZero=this.rightSetting?.zero??0;
+        this.rollZero=this.tiltReference?.zero??0;
         this.describe();
       } else this.fail('眼镜传感器已变化 · 请重新校准');
     } catch (e) { if(id===this.version)this.fail(explain(step,codeOf(e))); }
@@ -230,14 +262,33 @@ export class HeadControl {
     this.info(this.yaw ? '抬头亮灭屏 · 歪头切任务 · 右转脸说话 · 左转脸取消' :
       '抬头亮灭屏 · 歪头切任务 · 左右头控不可用，请用波轮');
   }
-  private finish(left:number) {
+  private advanceTurn(sign=0) {
+    // Turn angles are integrated in the sensor frame. The first measured side
+    // establishes its polarity. Only a matching opposite excursion can follow.
+    const threshold=Math.min(32,Math.max(15,Math.round(this.yawPeak*7.5)/10));
+    if(!this.measuringRight) {
+      this.leftSign=sign;
+      this.leftThreshold=sign?threshold:undefined;
+      this.measuringRight=true;
+      this.recenter();
+    } else {
+      this.finish(this.leftSign || -sign || this.previous?.left || 0,sign?threshold:undefined);
+    }
+  }
+  private finish(left:number,rightThreshold?:number) {
     if(!this.flat || !this.up)return;
     // A fresh basis invalidates the old roll zero. Keep the user's thresholds on skip.
     const old=tuning(this.previous);
     this.profile={flat:this.flat,up:this.up,left,frame:this.frame};
+    if(left) {
+      const l=this.leftThreshold??old.leftTurn, r=rightThreshold??old.rightTurn;
+      if(l!==undefined)this.profile.leftTurn=l;
+      if(r!==undefined)this.profile.rightTurn=r;
+    }
     if(old.nod!==undefined)this.profile.nod=old.nod;
+    if(old.leftTilt?.reverse===this.reverse)this.profile.leftTilt={...old.leftTilt,zero:0,pitch:0};
     if(old.right && old.right.reverse===this.reverse)this.profile.right={...old.right,zero:0,pitch:0};
-    this.startGuide('right');
+    this.startGuide('leftTilt');
   }
   private show(text:string,force=false) {
     const now=Date.now();
@@ -254,14 +305,14 @@ export class HeadControl {
         const held=this.centerSince ? now-this.centerSince : 0;
         if(held>=240) {
           this.centered=true;
-          this.guide('3/5 向左转脸 · 按下重新归零');
-          this.show('转头 0°  /  目标 20°\n保持平视，慢慢向左转脸',true);
+          this.guide(this.progress+' · 按下重新归零');
+          this.show('转头 0°  /  目标 20°\n保持平视，慢慢'+this.turnDirection,true);
         } else {
           this.show('偏离平视 '+Math.round(tilt)+'°  /  回到 8° 内\n'+
-            (!this.gyroAt || now-this.gyroAt>500 ? '等待陀螺仪 · 可跳过左右' : '先面向正前方 · '+percent(held,240)));
+            (!this.gyroAt || now-this.gyroAt>500 ? '等待陀螺仪 · 可跳过本步' : '先面向正前方 · '+percent(held,240)));
         }
       } else if(now-this.gyroAt>600) {
-        this.show('陀螺仪数据中断\n请回正 · 可跳过左右');
+        this.show('陀螺仪数据中断\n请回正 · 可跳过本步');
       }
       return;
     }
@@ -283,7 +334,7 @@ export class HeadControl {
     if (!this.flat) {
       this.flat=v;
       this.stable=undefined;
-      this.guide('2/5 正向抬头约 20° 保持 1 秒');
+      this.guide('2/7 正向抬头约 20° 保持 1 秒');
       this.show('抬头 0.0°  /  目标 15–40°\n慢慢抬头，保持稳定',true);
     } else {
       this.up=v;
@@ -293,13 +344,15 @@ export class HeadControl {
   }
 
   get turning(){return this.calibrating && !this.fine && !!this.up;}
+  private get turnDirection(){return this.measuringRight?'向右转脸':'向左转脸';}
   recenter() {
     if(!this.turning)return;
     this.centered=false;
     this.centerSince=0;
     this.yawAngle=0;
     this.yawSign=0;
-    this.guide('3/5 回正后向左转脸再回正');
+    this.yawPeak=0;
+    this.guide(this.progress+' · 回正后'+this.turnDirection+'再回正');
     this.show('请先回到平视位置\n静止片刻后开始测角',true);
   }
 
@@ -320,16 +373,22 @@ export class HeadControl {
       this.show('转动过大 · 面向正前方\n按下波轮重新归零',true);
       return;
     }
-    if(!this.yawSign && degrees>=20) {
+    if(this.measuringRight && this.leftSign && this.yawAngle*this.leftSign>5) {
+      // Keep the original zero so returning from the wrong side cannot pass.
+      this.show('方向相反 · 左转 '+degrees.toFixed(1)+'°\n请回正，再向右转脸');
+      return;
+    }
+    this.yawPeak=Math.max(this.yawPeak,degrees);
+    if(!this.yawSign && degrees>=19.95) {
       this.yawSign=Math.sign(this.yawAngle);
-      this.guide('3/5 已达标 · 慢慢转回正前方');
+      this.guide(this.progress+' 已达标 · 慢慢转回正前方');
       this.show('转头 '+degrees.toFixed(1)+'°  /  已达标\n请回正至 8° 内',true);
-    } else if(this.yawSign && this.yawAngle*this.yawSign<=8) {
-      this.finish(this.yawSign);
+    } else if(this.yawSign && degrees<=8) {
+      this.advanceTurn(this.yawSign);
     } else {
       const sideways=this.speed>0.3 && Math.abs(rate)<this.speed*0.45;
       this.show('转头 '+degrees.toFixed(1)+'°  /  '+(this.yawSign?'回正至 8° 内':'目标 20°')+'\n'+
-        (sideways?'向左转脸，不要歪头':this.yawSign?'慢慢转回正前方':'向左转脸 · '+percent(degrees,20)));
+        (sideways?this.turnDirection+'，不要歪头':this.yawSign?'慢慢转回正前方':this.turnDirection+' · '+percent(degrees,20)));
     }
   }
   private resetNod() {
@@ -343,7 +402,7 @@ export class HeadControl {
   configure(nod:boolean,reverse:boolean) {
     this.nodOn=nod;
     this.reverse=reverse;
-    this.rollZero=this.rightSetting?.zero??0;
+    this.rollZero=this.tiltReference?.zero??0;
     this.resetNod();
     this.resetTilt();
     if(this.profile)this.describe();
@@ -378,7 +437,7 @@ export class HeadControl {
     }
   }
   private detectTilt(pitch:number,roll:number,now:number) {
-    const setting=this.rightSetting;
+    const setting=this.tiltReference;
     const relative=roll-this.rollZero;
     const magnitude=Math.abs(relative);
     const right=relative<0;
@@ -401,10 +460,10 @@ export class HeadControl {
     this.levelSince=0;
     if(!this.tiltReady)return;
     const side=Math.sign(relative);
-    const threshold=right?(setting?.threshold??8):12;
+    const threshold=right?(this.rightSetting?.threshold??8):(this.leftSetting?.threshold??12);
     const hysteresis=this.tiltSide===side?1.2:0;
     if(magnitude<threshold-0.05-hysteresis || magnitude>38 ||
-       magnitude<(right?slope:slope*1.45)) {
+       magnitude<(right || this.leftSetting?slope:slope*1.45)) {
       this.tiltSince=this.tiltSide=0;
       return;
     }
@@ -448,7 +507,7 @@ export class HeadControl {
       const lean=roll-this.rollZero;
       const turn=this.yaw ? '转头 '+(this.yawAngle*p.left>=0?'左':'右')+Math.abs(this.yawAngle).toFixed(1)+'°' : '转脸未启用';
       this.show((deg>=0?'抬头 ':'低头 ')+Math.abs(deg).toFixed(1)+'°  /  '+turn+'\n'+
-        (lean>=0?'左歪 ':'右歪 ')+Math.abs(lean).toFixed(1)+'° / '+(lean>=0?12:this.rightSetting?.threshold??8)+'° · 相对起始');
+        (lean>=0?'左歪 ':'右歪 ')+Math.abs(lean).toFixed(1)+'° / '+(lean>=0?this.leftSetting?.threshold??12:this.rightSetting?.threshold??8)+'° · 相对起始');
     }
     this.detectNod(deg,roll,now,delta);
     this.detectTilt(deg,roll,now);
@@ -507,10 +566,12 @@ export class HeadControl {
     }
     // A deliberate left excursion cancels early. Right needs a return to centre.
     const left=this.profile?.left===Math.sign(this.peak);
-    if(amplitude>=0.38 && age>=100 && (left || (age>=260 && Math.abs(this.turn)<0.14))) {
+    const degrees=left?this.settings.leftTurn:this.settings.rightTurn;
+    const threshold=degrees===undefined?0.38:degrees*Math.PI/180;
+    if(amplitude>=threshold && age>=100 && (left || (age>=260 && Math.abs(this.turn)<0.14))) {
       this.resetTurn();
       this.ignoreUntil=now+1100;
       this.perform(left?'left':'right');
-    } else if(amplitude<0.38 && Math.abs(this.turn)<0.06 && age>180)this.resetTurn();
+    } else if(amplitude<threshold && Math.abs(this.turn)<0.06 && age>180)this.resetTurn();
   }
 }

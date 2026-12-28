@@ -1300,9 +1300,11 @@ test('Mac 按下立即发，左转撤销，编辑、断开、隐藏和计时中�
 
 const pose=angle=>({x:9.81*Math.sin(angle*Math.PI/180),y:0,z:9.81*Math.cos(angle*Math.PI/180)});
 async function skipFineSteps(app) {
-  assert.match(app.hud(),/4\/5 右歪/);
+  assert.match(app.hud(),/5\/7 左歪/);
   await app.press('跳过本步');
-  assert.match(app.hud(),/5\/5 点头/);
+  assert.match(app.hud(),/6\/7 右歪/);
+  await app.press('跳过本步');
+  assert.match(app.hud(),/7\/7 点头/);
   await app.press('跳过本步');
 }
 
@@ -1325,6 +1327,8 @@ async function calibrated(raw,sign=1,saved) {
     assert.match(app.hud(),/向左/);
     app.hold(0,10);
     app.shake(sign);
+    assert.match(app.hud(),/4\/7 右转脸/);
+    app.hold(0,10);app.shake(-sign);
   }
   await skipFineSteps(app);
   assert.match(app.hud(),/已校准/);
@@ -1550,6 +1554,8 @@ test('Mac 第三步可慢速转头并停留超过 35 秒，两种方向均显示
     app.feed(0,30,-sign*10);
     assert.doesNotMatch(app.hud(),/已校准/);
     app.feed(0,25,-sign*10);
+    assert.match(app.hud(),/4\/7 右转脸/);
+    app.feed(0,12);app.feed(0,60,-sign*10);app.feed(0,60,sign*10);
     await skipFineSteps(app);
     assert.match(app.hud(),/已校准/);
     assert.doesNotMatch(app.hud(),/目标 20°/);
@@ -1576,7 +1582,9 @@ test('Mac 校准第三步按下只归零，超长采样间隔不伪造转角，�
   assert.doesNotMatch(app.hud(),/已校准/);
   await app.press('重新归零');
   app.feed(0,12);
-  await app.press('跳过左右');
+  await app.press('跳过本步');
+  assert.match(app.hud(),/4\/7 右转脸/);
+  await app.press('跳过本步');
   await skipFineSteps(app);
   assert.match(app.hud(),/已校准/);
   assert.match(app.mobile(),/左右头控不可用/);
@@ -1828,20 +1836,32 @@ test('Mac 轻右歪 · 三轴低频可触发，左歪仍需原幅度和时长，
 function posture(app,roll,pitch,n) {
   for(let i=0;i<n;i++)rollSample(app,roll,pitch);
 }
-test('Mac 连续校准 · 一次进入五步，右歪和点头回正后统一保存，途中不录音或发送',async()=>{
+test('Mac 连续校准 · 一次进入七步，左右转脸、左右歪头和点头回正后统一保存，途中不录音或发送',async()=>{
  const saved=new Map(),app=await simulatedVoice('测试说话',saved);
  app.config.raw=true;
  assert.ok(!app.phone.some(el=>['校准右歪','校准点头'].includes(value(el.props.label))));
  await app.press('校准头控');
- assert.match(app.hud(),/1\/5 平视/);
- posture(app,0,0,24);assert.match(app.hud(),/2\/5 抬头/);
- posture(app,0,21,24);assert.match(app.hud(),/3\/5 转脸/);
+ assert.match(app.hud(),/1\/7 平视/);
+ posture(app,0,0,24);assert.match(app.hud(),/2\/7 抬头/);
+ posture(app,0,21,24);assert.match(app.hud(),/3\/7 左转脸/);
  posture(app,0,0,12);
  for(const rate of [2,-2])for(let i=0;i<7;i++){
    app.config.clock+=40;
    app.imu(pose(0),{x:0,y:0,z:rate,clockId:5,timestampUs:app.config.clock*1000});
  }
- assert.match(app.hud(),/4\/5 右歪/);
+ assert.match(app.hud(),/4\/7 右转脸/);
+ posture(app,0,0,12);
+ for(const rate of [-1.2,1.2])for(let i=0;i<8;i++){
+   app.config.clock+=40;
+   app.imu(pose(0),{x:0,y:0,z:rate,clockId:5,timestampUs:app.config.clock*1000});
+ }
+ assert.match(app.hud(),/5\/7 左歪/);
+ posture(app,4,-5,15);posture(app,-4,-5,12);
+ assert.match(app.hud(),/方向相反/);
+ posture(app,14,-5,12);assert.match(app.hud(),/请.*回正/);
+ posture(app,4,-5,6);
+ assert.equal(saved.has('headProfile.v1'),false);
+ assert.match(app.hud(),/6\/7 右歪/);
  posture(app,4,-5,15);await app.click();
  assert.match(app.hud(),/自然平视/);
  posture(app,4,-5,15);posture(app,12,-5,12);
@@ -1850,7 +1870,7 @@ test('Mac 连续校准 · 一次进入五步，右歪和点头回正后统一保
  assert.match(app.hud(),/请.*回正/);
  assert.equal(saved.has('headProfile.v1'),false);
  posture(app,4,-5,6);await flush();
- assert.match(app.hud(),/5\/5 点头/);
+ assert.match(app.hud(),/7\/7 点头/);
  assert.equal(saved.has('headProfile.v1'),false);
  posture(app,0,-3,15);posture(app,0,-11,6);await flush();
  assert.match(app.hud(),/请.*回正/);
@@ -1859,13 +1879,20 @@ test('Mac 连续校准 · 一次进入五步，右歪和点头回正后统一保
  const result=saved.get('headProfile.v1');
  assert.equal(result.right.threshold,6);assert.equal(result.nod,6);
  assert.equal(result.left,1);
+ assert.equal(result.leftTurn,24.1);assert.equal(result.rightTurn,16.5);
+ assert.equal(result.leftTilt.threshold,7.5);
  assert.equal(app.config.audioSources,undefined);assert.deepEqual(writes(app),[]);
  assert.match(app.hud(),/任务甲/);
  const next=await host(saved,undefined,{raw:true,clock:200000});
  await next.connect();
- assert.match(next.mobile(),/右歪 6° · 点头 6°/);
+ posture(next,4,-5,1);
+ assert.match(next.mobile(),/抬头 12.4° · 左转 24.1° · 右转 16.5°/);
+ assert.match(next.mobile(),/左歪 7.5° · 右歪 6° · 点头 6°/);
  posture(next,4,-5,10);posture(next,-2.4,-5,7);await flush();
  assert.match(next.hud(),/任务乙/);
+ posture(next,4,-5,10);posture(next,11,-5,15);await flush();
+ assert.match(next.hud(),/任务乙/);
+ posture(next,12,-5,15);await flush();assert.match(next.hud(),/任务甲/);
  await app.click();app.say();await app.pause();
  posture(app,0,-3,10);posture(app,0,-9.5,5);
  await flush();assert.deepEqual(writes(app),[]);
@@ -1873,8 +1900,11 @@ test('Mac 连续校准 · 一次进入五步，右歪和点头回正后统一保
 });
 async function reuse(app,kind) {
  await app.press('校准头控');await app.press('沿用基础');
- assert.match(app.hud(),/4\/5 右歪/);
- if(kind==='nod'){await app.press('跳过本步');assert.match(app.hud(),/5\/5 点头/);}
+ assert.match(app.hud(),/5\/7 左歪/);
+ if(kind==='leftTilt')return;
+ await app.press('跳过本步');
+ assert.match(app.hud(),/6\/7 右歪/);
+ if(kind==='nod'){await app.press('跳过本步');assert.match(app.hud(),/7\/7 点头/);}
 }
 test('Mac 沿用基础校准 · 取消、切到后台、中断、关闭点头都不会替换原值或开启确认',async()=>{
  const saved=new Map(),app=await calibrated(true,1,saved);
@@ -1916,7 +1946,7 @@ test('Mac 校准头控 · 已有记录可沿用基础，最后一步取消回滚
  const saved=new Map(),app=await calibrated(true,1,saved);
  const old=saved.get('headProfile.v1');
  await reuse(app,'right');lean(app,0,15);lean(app,-8,10);lean(app,0,6);
- assert.match(app.hud(),/5\/5 点头/);
+ assert.match(app.hud(),/7\/7 点头/);
  await app.press('取消校准');
  assert.equal(saved.get('headProfile.v1'),old);
  assert.match(app.mobile(),/右歪 8° · 点头 7°/);
@@ -1944,7 +1974,7 @@ test('Mac 慢歪 · 从平视缓慢歪头，停住切一次，慢慢回正后才
   assert.deepEqual(writes(app),[]);assert.equal(app.config.audioSources,undefined);
  }
 });
-test('Mac 慢歪 · 第四步缓慢歪到舒服的位置，使用停稳时的幅度而非经过的角度',async()=>{
+test('Mac 慢歪 · 第六步缓慢歪到舒服的位置，使用停稳时的幅度而非经过的角度',async()=>{
  const saved=new Map(),app=await calibrated(true,1,saved);
  await reuse(app,'right');lean(app,0,16);
  for(let i=1;i<=125;i++)rollSample(app,-12*i/125);
@@ -1997,4 +2027,41 @@ test('Mac 抬头开关屏 · 不打断录音，熄屏保留语音稿并取消自
  app.hold(0,8);app.hold(22,10);await flush();
  assert.match(app.hud(),/测试说话/);
  assert.deepEqual(writes(app),[]);
+});
+
+test('Mac 转脸校准 · 向同侧重复转动不能通过，重做右侧不丢失左侧，实测幅度分别生效',async()=>{
+ for(const sign of [1,-1]) {
+  const app=await turnGuide();
+  const swing=(direction,speed)=>{app.feed(0,10,direction*speed);app.feed(0,10,-direction*speed);};
+  swing(sign,80);
+  assert.match(app.hud(),/4\/7 右转脸/);
+  app.feed(0,12);app.feed(0,10,sign*70);
+  assert.match(app.hud(),/方向相反/);app.feed(0,12);app.feed(0,10,-sign*70);
+  assert.match(app.hud(),/4\/7 右转脸/);
+  await app.press('重新归零');app.feed(0,12);swing(-sign,55);
+  await skipFineSteps(app);
+  assert.match(app.mobile(),/左转 24° · 右转 16.5°/);
+  assert.deepEqual(writes(app),[]);assert.equal(app.config.audioSources,undefined);
+  app.feed(0,30);
+  await app.press('试头控');
+  swing(sign,55);await flush();assert.doesNotMatch(app.hud(),/左摇取消/);
+  app.feed(0,40);swing(sign,70);await flush();assert.match(app.hud(),/左摇取消.*未执行/);
+  app.feed(0,40);swing(-sign,50);await flush();assert.match(app.hud(),/右摇说话.*未执行/);
+  assert.equal(app.config.audioSources,undefined);assert.deepEqual(writes(app),[]);
+ }
+});
+test('Mac 七步校准 · 转脸重测中取消完整回滚，单独校准左歪保持慢动作灵敏度',async()=>{
+ const saved=new Map(), app=await calibrated(true,1,saved);
+ const original=saved.get('headProfile.v1');
+ await app.press('校准头控');app.hold(0,24);app.hold(20,24);app.hold(0,12);app.shake(1);
+ assert.match(app.hud(),/4\/7 右转脸/);await app.press('取消校准');
+ assert.equal(saved.get('headProfile.v1'),original);
+ await reuse(app,'leftTilt');lean(app,0,16);
+ for(let i=1;i<=125;i++)rollSample(app,8*i/125);
+ lean(app,8,18);lean(app,0,10);await app.right();await app.right();
+ const result=saved.get('headProfile.v1');
+ assert.ok(Math.abs(result.leftTilt.threshold-6)<0.25);
+ assert.equal(result.leftTurn,original.leftTurn);assert.equal(result.rightTurn,original.rightTurn);
+ app.hold(0,35);await app.right();lean(app,0,8);lean(app,6.5,20);await flush();
+ assert.match(app.hud(),/任务甲/);assert.deepEqual(writes(app),[]);
 });

@@ -154,7 +154,7 @@ async function changeGesture(nod:boolean) {
   finally {savingPrefs=false;}
 }
 const learnLabel = state('校准头控');
-const limitsLabel=state('右歪 8° · 点头 7°');
+const limitsLabel=state('');
 const controlLabel = state('关闭头控');
 const angleText = state('');
 const angleHeight = state(0);
@@ -213,7 +213,7 @@ const head = new HeadControl(s => {headInfo.set(s);limitsLabel.set(head.limits);
   const active=!!text && head.calibrating;
   learnLabel.set(active?'取消校准':'校准头控');
   trialLabel.set(active?(head.turning?'重新归零':head.canReuse?'沿用基础':'重做本步'):trial?'结束试用':'试头控');
-  controlLabel.set(active?(head.turning?'跳过左右':head.adjusting?'跳过本步':'校准提示'):'关闭头控');
+  controlLabel.set(active?(head.turning || head.adjusting?'跳过本步':'校准提示'):'关闭头控');
   drawGlass();
 });
 const motionCheck = new MotionCheck();
@@ -257,7 +257,7 @@ function setupHead() {
 function controlHead(){
   if(head.calibrating) {
     if(head.turning || head.adjusting)head.skipStep();
-    else feedback('平视 → 抬头 → 左转脸 → 右歪 → 点头');
+    else feedback('平视 → 抬头 → 左右转脸 → 左右歪头 → 点头');
     return;
   }
   feedback('头控已关闭 · 请用波轮');return head.disable();
@@ -1173,7 +1173,7 @@ async function wheel(event: KeyEvent) {
   if (head.calibrating) {
     if(action===0)head.cancel();
     else if(action===2 && (head.turning || head.adjusting))head.retryStep();
-    else if(action===1 && head.adjusting)head.skipStep();
+    else if(action===1 && (head.turning || head.adjusting))head.skipStep();
     return;
   }
   if (woke && (action !== 2 || transcript || draft.get().trim() || uncertain)) return;
@@ -1338,11 +1338,11 @@ export class MobileScene extends UIScene {
         button(nodLabel,142,()=>changeGesture(true)), Space(8),
         button(tiltLabel,148,()=>changeGesture(false)),
       ]),
-      line(limitsLabel, this.width, 28, 15, 1, true),
+      line(limitsLabel, this.width, 50, 14, 2, true),
       line(headInfo, this.width, 42, 15, 2, true),
       line(angleText, this.width, angleHeight, 18, 2),
       Row({}, [
-        button('检测传感器',108,checkMotion), Space(8), line('0.2.10 · 不录音',145,44,14,1,true),
+        button('检测传感器',108,checkMotion), Space(8), line('0.2.11 · 不录音',145,44,14,1,true),
       ]),
       line(probeText,this.width,80,15,4,true),
       line(title, this.width, 54, 19, 2),

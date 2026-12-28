@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.codexio.codex-io-console</string>
+<key>CFBundleName</key><string>Codex iO</string>
+<key>CFBundleDisplayName</key><string>Codex iO</string>
+<key>CFBundleExecutable</key><string>CodexIO</string>
+<key>CFBundleIconFile</key><string>App.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>仅在 Mac 私网提供已签名的手机小程序安装包。</string>
+</dict></plist>

@@ -1,0 +1,35 @@
+{
+  "name": "com.example.codexio",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "bridge": "node bridge.mjs",
+    "build:sensevoice": "sh build-sensevoice.sh sensevoice",
+    "bridge:io": "node bridge.mjs --bind 127.0.0.1 --port 7446 --qr --sensevoice",
+    "test": "npm run check && npm run build:compat && npm run test:logic && npm run build:mac && npm run test:mac",
+    "test:logic": "node --test task-status.test.mjs bridge.test.mjs ui.test.mjs operation-store.test.mjs new-chats.test.mjs glasses-mic.test.mjs wetype-speech.test.mjs sensevoice.test.mjs",
+    "test:desktop": "node bridge.mjs --check-codex --sensevoice",
+    "resources": "rapp resources",
+    "lint": "rapp lint",
+    "check": "rapp check",
+    "build": "node mac-rpk.mjs",
+    "dev": "rapp dev",
+    "build:mac": "node mac-rpk.mjs",
+    "test:mac": "MAC_RELEASE=1 node --test --test-name-pattern=\"Mac |镜片只有|校准三个|真实 WSS 投递|桌面队列 · 已有|未配置|电脑语音未|投递能力|桌面队列 · 队列不可用|手输草稿|取消扫码|读取暂时\" ui.test.mjs",
+    "test:isolated": "CODEX_IO_TEST_BIN=\"$(command -v codex)\" node --test queue-isolated.test.mjs idle-isolated.mjs",
+    "build:compat": "rapp build"
+  },
+  "dependencies": {
+    "selfsigned": "^5.5.0",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@rayneo/rapp-pack": "1.0.0",
+    "qrcode": "1.5.4",
+    "typescript": "5.9.3"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}

@@ -1,0 +1,414 @@
+import { GlassesMotion, codeOf, explain, usable, type Step } from './MotionCheck';
+import { storage, timers, type IMUEvent, type IMUComponent, type SensorAxes } from 'rapp';
+
+type Vec = number[];
+type Gesture = 'up' | 'nod' | 'left' | 'right' | 'previous' | 'next';
+type Profile = { flat: Vec; up: Vec; left: number; frame: string };
+const key = 'headProfile.v1';
+const dot = (a: Vec, b: Vec) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross=(a:Vec,b:Vec)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const length = (v: Vec) => Math.sqrt(dot(v,v));
+const normalize = (v: Vec) => { const n = length(v); return v.map(x => x/n); };
+const vector = (a: SensorAxes) => [a.x,a.y,a.z];
+const valid = (v?: Vec) => Array.isArray(v) && v.length === 3 && Math.abs(length(v)-1)<0.01;
+const aligned = (a: Vec, b: Vec) => dot(a,b)>0.991;
+
+const angle=(a:Vec,b:Vec)=>Math.acos(Math.max(-1,Math.min(1,dot(a,b))))*180/Math.PI;
+const percent=(value:number,target:number)=>Math.max(0,Math.min(100,Math.floor(value*100/target)))+'%';
+
+export class HeadControl {
+  private version = 0;
+  private stream?:GlassesMotion;
+  private watchdog?:ReturnType<typeof timers.setInterval>;
+  private paintAt=0;
+  private centerSince=0;
+  private centered=false;
+  private gyroAt=0;
+  private speed=0;
+  private yawAngle=0;
+  private yawSign=0;
+  private trial=false;
+  private profile?: Profile;
+  private frame = '';
+  private flat?: Vec;
+  private up?: Vec;
+  private stable?: Vec;
+  private since = 0;
+  private armed = false;
+  private raised = 0;
+  private nodOn=false;
+  private reverse=false;
+  private baseline?:number;
+  private dipSamples=0;
+  private tiltSide=0;
+  private tiltSince=0;
+  private levelSince=0;
+  private tiltReady=false;
+  private down = 0;
+  private neutral = 0;
+  private last = 0;
+  private lastGyro = 0;
+  private clock = -1;
+  private turn = 0;
+  private turnStart = 0;
+  private peak = 0;
+  private ignoreUntil = 0;
+  private reviewAt = 0;
+  private hasGyro = false;
+  calibrating = false;
+  get enabled() { return !!this.profile; }
+  get yaw() { return this.enabled && !!this.profile?.left && this.hasGyro; }
+
+  constructor(private info: (s:string)=>void, private prompt: (s:string)=>void,
+              private perform:(action:Gesture)=>void,private meter:(text:string)=>void) {}
+
+  preview(active:boolean) {
+    this.trial=active;
+    this.yawAngle=0;
+    this.review(active);
+    this.meter(active?'试头控 · 请面向正前方':'');
+  }
+
+  review(start: boolean) {
+    this.reviewAt = start ? Date.now() : 0;
+    this.resetNod();this.resetTilt();
+    this.resetTurn();
+  }
+  private resetTurn() {
+    this.turn = this.turnStart = this.peak = 0;
+  }
+  stop() {
+    this.version++;
+    timers.clearInterval(this.watchdog);
+    this.watchdog=undefined;
+    this.trial=this.centered=false;
+    this.paintAt=this.centerSince=this.gyroAt=this.yawAngle=this.yawSign=this.speed=0;
+    this.meter('');
+    this.stream?.stop();
+    this.stream=undefined;
+    this.profile = this.flat = this.up = this.stable = undefined;
+    this.calibrating = this.hasGyro = this.armed = false;
+    this.lastGyro = this.last = this.raised = this.ignoreUntil = 0;
+    this.review(false);
+  }
+  disable() {
+    this.stop();
+    this.info('头控已关闭 · 30 秒休眠');
+    return storage.remove(key);
+  }
+  private fail(message:string) {
+    const active = this.calibrating;
+    this.stop();
+    this.info(message);
+    if (active) this.prompt(message);
+  }
+  private guide(message:string) { this.info(message); this.prompt(message); }
+
+  async start(learn=false) {
+    this.stop();
+    const id = this.version;
+    this.calibrating = learn;
+    let step:Step='STORE';
+    try {
+      const stored = learn ? null : await storage.get<Profile>(key);
+      if (id !== this.version || (!learn && !stored)) return;
+      const stream=new GlassesMotion((a,g)=>{
+        if(id!==this.version)return;
+        if(g)this.gyro(g);
+        if(a && usable(a))this.sample(a);
+      },(stage,code)=>{if(id===this.version)this.fail(explain(stage,code));});
+      this.stream=stream;
+      if (learn) {
+        this.guide('请允许眼镜传感器 · 保持平视');
+        this.show('正在连接眼镜运动传感器',true);
+        const started=Date.now();
+        this.watchdog=timers.setInterval(()=>{
+          if(id!==this.version || !this.calibrating)return;
+          const age=Date.now()-(this.last||started);
+          if(age>3000)this.show(stream.step==='DATA'?'等待加速度数据 · 暂停计时\n检查眼镜连接，或取消后重试':'等待传感器授权或连接\n请查看手机提示',true);
+          else if(this.turning && Date.now()-this.gyroAt>1500)this.show('陀螺仪暂无数据\n可在手机跳过左右校准',true);
+        },1000);
+      }
+      await stream.open();
+      if(id!==this.version)return;
+      this.frame=stream.frame;
+      step='DATA';
+      if (learn) {this.guide('头控 1 · 平视保持 1 秒');this.show('保持平视 · 等待第一帧数据',true);}
+      else if (stored && stored.frame===this.frame && valid(stored.flat) && valid(stored.up) &&
+               [0,-1,1].includes(stored.left) && dot(stored.flat,stored.up)<0.975 && dot(stored.flat,stored.up)>0.63) {
+        this.profile = stored;
+        this.describe();
+      } else this.fail('眼镜传感器已变化 · 请重新校准');
+    } catch (e) { if(id===this.version)this.fail(explain(step,codeOf(e))); }
+  }
+  private describe() {
+    this.info(this.yaw ? '抬头显示 · 歪头切任务 · 右转脸说话 · 左转脸取消' :
+      '抬头显示 · 歪头切任务 · 左右头控不可用，请用波轮');
+  }
+  private finish(left:number) {
+    if(!this.flat || !this.up)return;
+    this.profile={flat:this.flat,up:this.up,left,frame:this.frame};
+    this.calibrating=false;
+    timers.clearInterval(this.watchdog);
+    this.watchdog=undefined;
+    this.trial=this.centered=false;
+    this.paintAt=this.centerSince=this.gyroAt=this.yawAngle=this.yawSign=this.speed=0;
+    this.meter('');
+    const id=this.version;
+    void storage.set(key,this.profile).catch(()=>{if(id===this.version)this.info('头控仅本次有效 · 保存失败');});
+    this.describe();
+    this.prompt(left?'已校准 · 右摇说话 · 左摇取消':'已校准 · 左右请用波轮');
+    this.ignoreUntil=Date.now()+1400;
+    this.resetTurn();
+  }
+  private show(text:string,force=false) {
+    const now=Date.now();
+    if(!force && now>=this.paintAt && now-this.paintAt<90)return;
+    this.paintAt=now;
+    this.meter(text);
+  }
+  private learn(v:Vec, now:number) {
+    if(this.up && this.flat) {
+      const tilt=angle(this.flat,v);
+      if(!this.centered) {
+        if(tilt>8 || !this.gyroAt || now-this.gyroAt>500 || this.speed>0.24) this.centerSince=0;
+        else if(!this.centerSince)this.centerSince=now;
+        const held=this.centerSince ? now-this.centerSince : 0;
+        if(held>=240) {
+          this.centered=true;
+          this.guide('第 3 步 · 向左转脸 · 按下重新归零');
+          this.show('转头 0°  /  目标 20°\n保持平视，慢慢向左转脸',true);
+        } else {
+          this.show('偏离平视 '+Math.round(tilt)+'°  /  回到 8° 内\n'+
+            (!this.gyroAt || now-this.gyroAt>500 ? '等待陀螺仪 · 可跳过左右' : '先面向正前方 · '+percent(held,240)));
+        }
+      } else if(now-this.gyroAt>600) {
+        this.show('陀螺仪数据中断\n请回正 · 可跳过左右');
+      }
+      return;
+    }
+    const deg=this.flat ? angle(this.flat,v) : 0;
+    const ready=!this.flat || (deg>=15 && deg<=40);
+    if(!ready || !this.stable || dot(this.stable,v)<0.997) {
+      this.stable=ready?v:undefined;
+      this.since=now;
+    }
+    const elapsed=now-this.since;
+    if(this.flat) {
+      this.show('抬头 '+deg.toFixed(1)+'°  /  目标 15–40°\n'+
+        (!ready ? (deg<15?'再抬高一点':'稍微低一点') : '保持稳定 · '+percent(elapsed,720)));
+    } else {
+      const drift=this.stable ? angle(this.stable,v) : 0;
+      this.show('平视 · 晃动 '+drift.toFixed(1)+'°\n保持稳定 · '+percent(elapsed,720));
+    }
+    if(!ready || elapsed<720)return;
+    if (!this.flat) {
+      this.flat=v;
+      this.stable=undefined;
+      this.guide('头控 2 · 正向抬头约 20° 保持 1 秒');
+      this.show('抬头 0.0°  /  目标 15–40°\n慢慢抬头，保持稳定',true);
+    } else {
+      this.up=v;
+      if (!this.hasGyro) this.finish(0);
+      else this.recenter();
+    }
+  }
+
+  get turning(){return this.calibrating && !!this.up;}
+  skipTurn(){if(this.turning)this.finish(0);}
+  recenter() {
+    if(!this.turning)return;
+    this.centered=false;
+    this.centerSince=0;
+    this.yawAngle=0;
+    this.yawSign=0;
+    this.guide('头控 3 · 回正后向左转脸再回正');
+    this.show('请先回到平视位置\n静止片刻后开始测角',true);
+  }
+
+  // Calibrate from a slow relative rotation about gravity. The polarity is
+  // unknown until the user performs the requested leftward excursion.
+  private learnTurn(g:Vec,dt:number,now:number) {
+    if(!this.centered || !this.flat)return;
+    if(!(dt>0 && dt<=0.5) || now-this.last>700) {
+      this.recenter();
+      this.show('数据间断 · 仅重置转头角度\n面向正前方重新归零',true);
+      return;
+    }
+    const rate=dot(g,this.flat);
+    if(Math.abs(rate)>0.035 && Math.abs(rate)<=7) this.yawAngle+=rate*dt*180/Math.PI;
+    const degrees=Math.abs(this.yawAngle);
+    if(degrees>90) {
+      this.recenter();
+      this.show('转动过大 · 面向正前方\n按下波轮重新归零',true);
+      return;
+    }
+    if(!this.yawSign && degrees>=20) {
+      this.yawSign=Math.sign(this.yawAngle);
+      this.guide('第 3 步 · 已达标 · 慢慢转回正前方');
+      this.show('转头 '+degrees.toFixed(1)+'°  /  已达标\n请回正至 8° 内',true);
+    } else if(this.yawSign && this.yawAngle*this.yawSign<=8) {
+      this.finish(this.yawSign);
+    } else {
+      const sideways=this.speed>0.3 && Math.abs(rate)<this.speed*0.45;
+      this.show('转头 '+degrees.toFixed(1)+'°  /  '+(this.yawSign?'回正至 8° 内':'目标 20°')+'\n'+
+        (sideways?'向左转脸，不要歪头':this.yawSign?'慢慢转回正前方':'向左转脸 · '+percent(degrees,20)));
+    }
+  }
+  private resetNod() {
+    this.down=this.neutral=this.dipSamples=0;
+    this.baseline=undefined;
+  }
+  private resetTilt() {
+    this.levelSince=this.tiltSince=this.tiltSide=0;
+    this.tiltReady=false;
+  }
+  configure(nod:boolean,reverse:boolean) {
+    this.nodOn=nod;
+    this.reverse=reverse;
+    this.resetNod();
+    this.resetTilt();
+    if(this.profile)this.describe();
+  }
+  private detectNod(pitch:number,roll:number,now:number,delta:number) {
+    if(!this.reviewAt || (!this.nodOn && !this.trial) || this.turnStart || now<this.ignoreUntil ||
+        Math.abs(roll)>8 || Math.abs(pitch)>42) {this.resetNod();return;}
+    // Measure the nod from the reading posture. Require a dip and a return.
+    if(this.baseline===undefined) {
+      if(Math.abs(pitch)<=18){this.baseline=pitch;this.neutral=now;}
+      return;
+    }
+    const drop=this.baseline-pitch;
+    if(this.down) {
+      const age=now-this.down;
+      if(age>1350 || drop< -7 || drop>34){this.resetNod();return;}
+      if(drop>=5)this.dipSamples++;
+      if(drop<=3) {
+        const ok=age>=80 && (this.dipSamples>=2 || delta>=180);
+        this.resetNod();
+        if(ok)this.perform('nod');
+      }
+      return;
+    }
+    if(Math.abs(drop)<2.5) {
+      this.baseline+=0.12*(pitch-this.baseline);
+    } else if(now-this.neutral<120 || drop<0) {
+      this.resetNod();
+    } else if(drop>=6.95 && now-this.reviewAt>=240) {
+      this.down=now;this.dipSamples=1;
+    }
+  }
+  private detectTilt(pitch:number,roll:number,now:number) {
+    if(this.turnStart || now<this.ignoreUntil || (this.reviewAt && !this.trial) || Math.abs(pitch)>13) {
+      this.resetTilt();return;
+    }
+    const magnitude=Math.abs(roll);
+    if(magnitude<5) {
+      this.tiltSince=this.tiltSide=0;
+      if(!this.levelSince)this.levelSince=now;
+      if(now-this.levelSince>=120)this.tiltReady=true;
+      return;
+    }
+    this.levelSince=0;
+    if(!this.tiltReady)return;
+    if(magnitude<11.95 || magnitude>38 || magnitude<Math.abs(pitch)*1.45) {
+      this.tiltSince=this.tiltSide=0;
+      return;
+    }
+    const side=Math.sign(roll);
+    if(this.tiltSide!==side) {this.tiltSince=now;this.tiltSide=side;return;}
+    if(now-this.tiltSince>=300) {
+      this.resetTilt();
+      this.perform(side>0?'previous':'next');
+    }
+  }
+  private sample(a:SensorAxes) {
+    const delta=Date.now()-this.last;
+    const now=Date.now(), raw=vector(a), n=length(raw);
+    const reliable=n>=7.8 && n<=11.8;
+    if (now-this.last>(this.calibrating?700:420) || now<this.last || !reliable) {
+      this.stable=undefined;
+      this.resetNod();this.resetTilt();this.raised=0;
+      this.armed=false;
+    }
+    this.last=now;
+    if (!reliable) {
+      if(this.calibrating)this.show('加速度模长 '+n.toFixed(2)+' · 等待稳定\n请保持静止');
+      return;
+    }
+    const v=normalize(raw);
+    if(this.calibrating){this.learn(v,now);return;}
+    const p=this.profile;
+    if(!p)return;
+    const c=dot(p.flat,v);
+    const axis=normalize(p.up.map((x,i)=>x-p.flat[i]*dot(p.flat,p.up)));
+    const pitch=dot(axis,v);
+    const deg=Math.atan2(pitch,c)*180/Math.PI;
+    // The plane spanned by level and raised gravity is the pitch plane.
+    const polarity=(p.left || 1)*(this.reverse?-1:1);
+    const roll=Math.atan2(dot(cross(axis,p.flat),v)*polarity,c)*180/Math.PI;
+    if(this.trial) {
+      const turn=this.yaw ? '转头 '+(this.yawAngle*p.left>=0?'左':'右')+Math.abs(this.yawAngle).toFixed(1)+'°' : '转脸未启用';
+      this.show((deg>=0?'抬头 ':'低头 ')+Math.abs(deg).toFixed(1)+'°  /  '+turn+'\n'+
+        (roll>=0?'左歪 ':'右歪 ')+Math.abs(roll).toFixed(1)+'° · 相对起始姿势');
+    }
+    this.detectNod(deg,roll,now,delta);
+    this.detectTilt(deg,roll,now);
+    const straight=c>0.72 && Math.abs(pitch)>0.82*Math.sqrt(Math.max(0,1-c*c));
+    if(aligned(p.flat,v))this.armed=true;
+    if (this.armed && straight && pitch>Math.max(0.19,dot(p.up,axis)*0.60)) {
+      if(!this.raised)this.raised=now;
+      else if (now-this.raised>=230) {this.armed=false;this.perform('up');}
+    } else this.raised=0;
+  }
+  input(event:IMUEvent) {
+    this.stream?.input(event);
+  }
+  private gyro(g:IMUComponent) {
+    if(g && g.accuracy!=='unreliable' && vector(g).every(Number.isFinite) && Number.isFinite(g.timestampUs)) {
+      const now=Date.now();
+      this.gyroAt=now;
+      this.speed=length(vector(g));
+      if(!this.hasGyro){this.hasGyro=true;if(this.profile)this.describe();}
+      const dt=(g.timestampUs-this.lastGyro)/1e6;
+      const same=this.clock===g.clockId && this.lastGyro>0;
+      const good=same && dt>0 && dt<0.16;
+      this.clock=g.clockId;
+      this.lastGyro=g.timestampUs;
+      if(this.turning) {
+        this.learnTurn(vector(g),same?dt:0,now);
+        return;
+      }
+      if(this.trial && this.profile && good) {
+        const rate=dot(vector(g),this.profile.flat);
+        if(Math.abs(rate)>0.035)this.yawAngle+=rate*dt*180/Math.PI;
+      }
+      if(!good)this.resetTurn();
+      else if(this.profile?.left)this.rotation(vector(g),dt);
+    }
+
+  }
+  private rotation(g:Vec,dt:number) {
+    const now=Date.now(), flat=this.profile?.flat ?? this.flat;
+    if(!flat || now<this.ignoreUntil || now-this.last>350 || !Number.isFinite(length(g)))return;
+    const rate=dot(g,flat);
+    if(!this.turnStart) {
+      if(Math.abs(rate)<0.85 || Math.abs(rate)<length(g)*0.8)return;
+      this.turnStart=now;
+      this.resetNod();this.resetTilt();
+    }
+    this.turn+=rate*dt;
+    if(Math.abs(this.turn)>Math.abs(this.peak))this.peak=this.turn;
+    const age=now-this.turnStart, amplitude=Math.abs(this.peak);
+    if(age>1400 || amplitude>1.2 || Math.abs(rate)>7) {
+      this.resetTurn();this.ignoreUntil=now+550;return;
+    }
+    // A deliberate left excursion cancels early. Right needs a return to centre.
+    const left=this.profile?.left===Math.sign(this.peak);
+    if(amplitude>=0.38 && age>=100 && (left || (age>=260 && Math.abs(this.turn)<0.14))) {
+      this.resetTurn();
+      this.ignoreUntil=now+1100;
+      this.perform(left?'left':'right');
+    } else if(amplitude<0.38 && Math.abs(this.turn)<0.06 && age>180)this.resetTurn();
+  }
+}

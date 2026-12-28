@@ -1,0 +1,19 @@
+{
+  "package": "com.example.codexio",
+  "version": "0.2.6+17",
+  "name": "@string/app_name",
+  "lang": "system",
+  "icon": "res/app_icon.svg",
+  "scenes": {
+    "glasses": "always",
+    "phone": "always"
+  },
+  "networkHosts": [
+    "127.0.0.1"
+  ],
+  "permissions": [
+    "microphone",
+    "camera",
+    "clipboard", "sensors"
+  ]
+}

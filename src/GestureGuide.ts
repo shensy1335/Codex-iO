@@ -46,7 +46,7 @@ export class GestureGuide {
       this.show('自然平视 · '+progress+'%\n'+this.name+'起点 '+axis.toFixed(1)+'°');
       if(progress===100) {
         this.level=this.sum/this.frames;this.straight=this.sumOther/this.frames;
-        this.step=2;this.reset();this.show(action+'\n到舒服的位置稍停',true);
+        this.step=2;this.reset();this.show(action+(right?'\n慢慢歪到舒服的位置，停稳':'\n到舒服的位置稍停'),true);
       }
       return;
     }
@@ -61,7 +61,13 @@ export class GestureGuide {
         hint=right?'头别低，右耳靠向右肩':'请直着点头，不要歪头';
       if(hint){this.reset();this.show(live+'\n'+hint);return;}
       const progress=this.stable(delta,other,now,right?320:160);
-      this.show(live+'\n稍停 · '+progress+'%');
+      // During a slow excursion the first few frames above 6° are not the held pose.
+      // Don't accept a window with a consistent outward drift as the final angle.
+      if(right && progress===100 && Math.abs(delta-this.anchor)>0.3 &&
+         Math.abs(this.sum/this.frames-this.anchor)>0.14) {
+        this.reset();this.show(live+'\n到舒服的位置停稳');return;
+      }
+      this.show(live+'\n保持 · '+progress+'%');
       if(progress===100) {
         this.peak=this.sum/this.frames;
         this.step=3;this.reset();this.show('请慢慢回正\n已测 '+this.peak.toFixed(1)+'°',true);

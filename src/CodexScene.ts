@@ -87,7 +87,37 @@ let idleTimer: ReturnType<typeof timers.setInterval> | undefined;
 let elapsedTimer: ReturnType<typeof timers.setInterval> | undefined;
 let elapsedBase: number | undefined;
 let sampledAt = 0;
-const idleMs = 30000;
+const idleOptions = [10, 15, 30, 60, 120, 300, 0];
+const idleKey = 'lensIdleSeconds.v1';
+const idleLabel = state('自动熄屏 · 30秒');
+let idleSeconds = 30;
+let idleLoad: Promise<void> | undefined;
+let savingIdle = false;
+
+function setIdleTime(seconds: number) {
+  idleSeconds = seconds;
+  const duration = seconds >= 60 ? seconds / 60 + '分' : seconds + '秒';
+  idleLabel.set('自动熄屏 · ' + (seconds ? duration : '关'));
+  armSleep();
+}
+
+function loadIdleTime() {
+  return idleLoad ??= storage.get<number>(idleKey).then(seconds => {
+    if (typeof seconds === 'number' && idleOptions.includes(seconds)) setIdleTime(seconds);
+  }).catch(() => { status.set('未能读取熄屏设置 · 暂用 30 秒'); });
+}
+
+async function cycleIdleTime() {
+  if (savingIdle) return;
+  savingIdle = true;
+  try {
+    await loadIdleTime();
+    setIdleTime(idleOptions[(idleOptions.indexOf(idleSeconds) + 1) % idleOptions.length]);
+    await storage.set(idleKey, idleSeconds);
+  } catch {
+    status.set('熄屏时间仅本次生效 · 本地保存失败');
+  } finally { savingIdle = false; }
+}
 
 const trialLabel = state('试头控');
 const nodLabel=state('点头确认 · 读取中');
@@ -146,12 +176,12 @@ function testHead() {
   head.preview(trial);
   feedback(trial ? '试头控 · 仅显示动作，不录音不发送' : '已退出试用 · 单击说话');
 }
-const headInfo = state('30 秒休眠 · 首次使用请校准头控');
+const headInfo = state('首次使用请校准头控');
 const head = new HeadControl(s => {headInfo.set(s);limitsLabel.set(head.limits);}, s => {feedback(s);armSleep();}, action => {
   if (!lensMounted || !appContext.isSceneVisible('glasses') || learning || submitting || connecting || uncertain) return;
   if (trial) {
     interact();
-    feedback('试头控 · ' + ({up:'抬头显示',left:'左摇取消',right:'右摇说话',nod:nodEnabled?'点头发送':'点头已识别 · 确认已关',previous:'左歪 · 上个任务',next:'右歪 · 下个任务'})[action] + ' · 未执行');
+    feedback('试头控 · ' + ({up:'抬头亮灭屏',left:'左摇取消',right:'右摇说话',nod:nodEnabled?'点头发送':'点头已识别 · 确认已关',previous:'左歪 · 上个任务',next:'右歪 · 下个任务'})[action] + ' · 未执行');
     return;
   }
   if(action==='previous' || action==='next') {
@@ -163,7 +193,7 @@ const head = new HeadControl(s => {headInfo.set(s);limitsLabel.set(head.limits);
     return;
   }
   if (action === 'up') {
-    if (!lensOpacity.get()) interact();
+    if (!voiceThread && !voiceBusy && !motionCheck.busy) toggleSleep();
     return;
   }
   if (action === 'left') {
@@ -257,14 +287,17 @@ function showTask(label: string, time?: TurnTime) {
 function armSleep() {
   timers.clearInterval(idleTimer);
   idleTimer = undefined;
-  if (lensMounted && lensOpacity.get() !== 0) idleTimer = timers.setInterval(sleepLens, idleMs);
+  if (!lensMounted || !idleSeconds || lensOpacity.get() === 0) return;
+  // Short idle settings must leave enough time to review the whole transcript.
+  const seconds = Math.max(idleSeconds, countdown === undefined ? 0 : maxReviewSeconds + 1);
+  idleTimer = timers.setInterval(sleepLens, seconds * 1000);
 }
 
 function sleepLens() {
   if (voiceThread || voiceBusy || learning || head.calibrating || motionCheck.busy || submitting || connecting) return;
+  holdDraft();
   timers.clearInterval(idleTimer);
   idleTimer = undefined;
-  holdDraft();
   lensOpacity.set(0);
   sleepLabel.set('唤醒');
 }
@@ -313,6 +346,7 @@ function trackDraft() {
   }
 }
 
+const maxReviewSeconds = 25;
 let countdown: ReturnType<typeof timers.setInterval> | undefined;
 let countdownId = 0;
 let confirmByNod: (()=>void) | undefined;
@@ -322,8 +356,11 @@ function stopCountdown() {
   head.review(false);
   confirmByNod = undefined;
   countdownId++;
-  timers.clearInterval(countdown);
-  countdown = undefined;
+  if (countdown !== undefined) {
+    timers.clearInterval(countdown);
+    countdown = undefined;
+    armSleep();
+  }
 }
 
 function holdDraft() {
@@ -340,7 +377,7 @@ function scheduleDraft() {
   const source = newSource;
   const channel = socket;
   const id = countdownId;
-  const seconds = Math.min(25, 4 + Math.ceil(Array.from(original).length / 5));
+  const seconds = Math.min(maxReviewSeconds, 4 + Math.ceil(Array.from(original).length / 5));
   const start = Date.now();
   let last = start;
   let autoPage = 0;
@@ -1193,6 +1230,7 @@ export class GlassesScene extends UIScene {
 
   protected override buildContent(): UI {
     lensMounted = true;
+    void loadIdleTime();
     void loadGestures();
     const resumeHead = () => {void head.start().then(()=>{if(trial)head.preview(true);});};
     if (appContext.isSceneVisible('glasses')) resumeHead();
@@ -1287,8 +1325,8 @@ export class MobileScene extends UIScene {
       ]),
       line(macState,this.width,40,15,2,true),
       Row({}, [
-        line(position, 138, 44, 17, 1, true), Space(6),
-        button(sleepLabel, 68, toggleSleep), Space(6), line('30 秒', 58, 40, 14, 1, true),
+        line(position, 108, 44, 15, 1, true), Space(6),
+        button(sleepLabel, 54, toggleSleep), Space(6), button(idleLabel, 134, cycleIdleTime),
       ]),
       Row({}, [
         button(learnLabel, 96, setupHead), Space(8),
@@ -1304,7 +1342,7 @@ export class MobileScene extends UIScene {
       line(headInfo, this.width, 42, 15, 2, true),
       line(angleText, this.width, angleHeight, 18, 2),
       Row({}, [
-        button('检测传感器',108,checkMotion), Space(8), line('0.2.9 · 不录音',145,44,14,1,true),
+        button('检测传感器',108,checkMotion), Space(8), line('0.2.10 · 不录音',145,44,14,1,true),
       ]),
       line(probeText,this.width,80,15,4,true),
       line(title, this.width, 54, 19, 2),
@@ -1354,6 +1392,7 @@ export class MobileScene extends UIScene {
   }
 
   protected override buildContent(): UI {
+    void loadIdleTime();
     void restoreMac();
     return Scroll({ axis: 'vertical', controller: this.scroll }, [this.controls()]).style({
       width: Dimension.percent(1), height: Dimension.percent(1), backgroundColor: 0x07160c,

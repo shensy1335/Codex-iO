@@ -9,12 +9,16 @@ if [[ ! -f ../build/App.icns || icon.swift -nt ../build/App.icns ]];then
  swift icon.swift ../build/App.iconset
  iconutil -c icns ../build/App.iconset -o ../build/App.icns
 fi
-hash=$(shasum -a 256 "$art/Codex-iO-Mac-0.2.9.rpk" | cut -d' ' -f1)
+hash=$(shasum -a 256 "$art/Codex-iO-Mac-0.2.10.rpk" | cut -d' ' -f1)
 sed "s/__RPK_SHA256__/$hash/" share.cjs > "$out/Contents/Resources/share.cjs"
-cp ../build/App.icns "$art/Codex-iO-Mac-0.2.9.rpk" "$out/Contents/Resources/"
-if [[ ! -f "$art/HeadGuide.mp4" ]]; then
+cp ../build/App.icns "$art/Codex-iO-Mac-0.2.10.rpk" "$out/Contents/Resources/"
+if [[ ! -f "$art/HeadGuide.mp4" || ../film/main.swift -nt "$art/HeadGuide.mp4" || ../film/Figure.swift -nt "$art/HeadGuide.mp4" ]]; then
  swiftc -O ../film/Figure.swift ../film/main.swift -o ../build/film
- ../build/film "$art/HeadGuide.mp4"
+ tmp="$(mktemp -d ../build/render.XXXXXXXX)"
+ ../build/film "$tmp/HeadGuide.mp4"
+ mv "$tmp/HeadGuide.mp4" "$art/HeadGuide.mp4"
+ rm -f -- "$tmp"/HeadGuide.mp4.sb-*(N)
+ rmdir "$tmp"
 fi
 cp "$art/HeadGuide.mp4" "$out/Contents/Resources/HeadGuide.mp4"
 cp Info.plist "$out/Contents/"

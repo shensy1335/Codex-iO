@@ -37,6 +37,7 @@ export class HeadControl {
   private since = 0;
   private armed = false;
   private raised = 0;
+  private levelForUp = 0;
   private nodOn=false;
   private reverse=false;
   private baseline?:number;
@@ -114,7 +115,7 @@ export class HeadControl {
     this.paintAt=this.centerSince=this.yawAngle=this.yawSign=this.speed=0;
     this.settings=tuning(result);
     this.rollZero=this.rightSetting?.zero??0;
-    this.review(false);this.armed=false;this.raised=0;
+    this.review(false);this.armed=false;this.raised=this.levelForUp=0;
     this.ignoreUntil=Date.now()+500;
     this.meter('');
     this.describe();
@@ -168,12 +169,12 @@ export class HeadControl {
     this.stream=undefined;
     this.profile = this.flat = this.up = this.stable = undefined;
     this.calibrating = this.hasGyro = this.armed = false;
-    this.lastGyro = this.last = this.raised = this.ignoreUntil = 0;
+    this.lastGyro = this.last = this.raised = this.levelForUp = this.ignoreUntil = 0;
     this.review(false);
   }
   disable() {
     this.stop();
-    this.info('头控已关闭 · 30 秒休眠');
+    this.info('头控已关闭 · 可用波轮唤醒');
     return storage.remove(key);
   }
   private fail(message:string) {
@@ -226,8 +227,8 @@ export class HeadControl {
     } catch (e) { if(id===this.version)this.fail(explain(step,codeOf(e))); }
   }
   private describe() {
-    this.info(this.yaw ? '抬头显示 · 歪头切任务 · 右转脸说话 · 左转脸取消' :
-      '抬头显示 · 歪头切任务 · 左右头控不可用，请用波轮');
+    this.info(this.yaw ? '抬头亮灭屏 · 歪头切任务 · 右转脸说话 · 左转脸取消' :
+      '抬头亮灭屏 · 歪头切任务 · 左右头控不可用，请用波轮');
   }
   private finish(left:number) {
     if(!this.flat || !this.up)return;
@@ -391,15 +392,17 @@ export class HeadControl {
         this.levelSince=now;this.levelAnchor=roll;
       }
       if(now-this.levelSince>=120)this.tiltReady=true;
-      // Only compensate small stable mounting offsets, never chase a held gesture.
-      if(!setting && now-this.levelSince>=200 && Math.abs(roll)<=4.1)this.rollZero=roll;
+      // A slow lean can stay near level for seconds. Never integrate its motion into zero.
+      // Use the stationary window's anchor, not the latest moving frame.
+      if(!setting && now-this.levelSince>=560 && Math.abs(roll-this.levelAnchor)<0.25 &&
+          Math.abs(this.levelAnchor)<=4.1)this.rollZero=this.levelAnchor;
       return;
     }
     this.levelSince=0;
     if(!this.tiltReady)return;
     const side=Math.sign(relative);
     const threshold=right?(setting?.threshold??8):12;
-    const hysteresis=right && this.tiltSide===side?1.2:0;
+    const hysteresis=this.tiltSide===side?1.2:0;
     if(magnitude<threshold-0.05-hysteresis || magnitude>38 ||
        magnitude<(right?slope:slope*1.45)) {
       this.tiltSince=this.tiltSide=0;
@@ -417,7 +420,7 @@ export class HeadControl {
     const reliable=n>=7.8 && n<=11.8;
     if (now-this.last>(this.calibrating?700:420) || now<this.last || !reliable) {
       this.stable=undefined;this.fine?.reset();
-      this.resetNod();this.resetTilt();this.raised=0;
+      this.resetNod();this.resetTilt();this.raised=this.levelForUp=0;
       this.armed=false;
     }
     this.last=now;
@@ -450,7 +453,10 @@ export class HeadControl {
     this.detectNod(deg,roll,now,delta);
     this.detectTilt(deg,roll,now);
     const straight=c>0.72 && Math.abs(pitch)>0.82*Math.sqrt(Math.max(0,1-c*c));
-    if(aligned(p.flat,v))this.armed=true;
+    if(aligned(p.flat,v)) {
+      if(!this.levelForUp)this.levelForUp=now;
+      if(now-this.levelForUp>=120)this.armed=true;
+    } else this.levelForUp=0;
     if (this.armed && straight && pitch>Math.max(0.19,dot(p.up,axis)*0.60)) {
       if(!this.raised)this.raised=now;
       else if (now-this.raised>=230) {this.armed=false;this.perform('up');}

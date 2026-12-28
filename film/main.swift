@@ -6,9 +6,9 @@ let W=1600,H=900,fps=30
 let fig=Figure()
 let navy=0x102443,blue=0x204fde,muted=0x475f7a,mint=0x28e2bc,white=0xffffff
 let steps:[(String,String,String,String,String)]=[
- ("抬头唤醒","镜片休眠时","抬头，稍停一下","镜片亮起后，回到平视。","抬头"),
- ("左歪头","切换任务","上一个任务","左耳靠近左肩，停 约 0.3 秒。","左歪"),
- ("右歪头","切换任务","下一个任务","回正后再歪头，每次只切一个。","右歪"),
+ ("抬头亮灭屏","镜片显示","抬头，稍停一下","回正后再抬头，切换亮屏和熄屏。","抬头"),
+ ("左歪头","切换任务","上一个任务","左耳慢慢靠近左肩，停稳片刻。","左歪"),
+ ("右歪头","切换任务","下一个任务","慢慢歪头，保持只切一次，回正再歪。","右歪"),
  ("右转脸","开始说话","向右转，再回正","看到录音提示后说话，停顿自动结束。","右转"),
  ("左转脸","取消操作","向左转，取消","录音或确认语音稿时可用。","左转"),
  ("轻点头","确认发送","轻轻低头，再回正","语音稿倒计时期间，回正就发。","低头"),
@@ -29,7 +29,7 @@ func draw(_ c:CGContext,_ sec:Double) {
  let p:Double
  switch i {
  case 0:p=move(t,0.78,0.68,1.09)
- case 1,2:p=move(t,0.68,0.62,1.48)
+ case 1,2:p=move(t,0.5,1.05,1.12)
  case 3,4:p=move(t,0.82,0.39,0.27)+move(t,2.46,0.39,0.27)
  case 5:p=move(t,1.0,0.4,0.24)+move(t,2.94,0.4,0.24)
  default:p=0
@@ -125,7 +125,7 @@ func draw(_ c:CGContext,_ sec:Double) {
   text("倒计时到零仍会自动发送。",84,731,30,muted)
  } else {
   let num=Int(a.rounded())
-  let label = i==0 ? "稍停后亮屏" : i<3 ? "保持 0.3 秒" : i<5 ? "鼻尖转向" : "轻点约 7°"
+  let label = i==0 ? "亮屏或熄屏" : i<3 ? "保持 0.3 秒" : i<5 ? "鼻尖转向" : "轻点约 7°"
   fill(82,520,492,93,20,0xe0ebff)
   text(s.4,109,578,29,blue,1)
   text(String(num)+"°",192,582,45,blue,2,false,1,true)
@@ -180,4 +180,5 @@ for idx in 0..<Int((total*Double(fps)).rounded()){
 }
 input.markAsFinished()
 let sem=DispatchSemaphore(value:0);writer.finishWriting{sem.signal()};sem.wait()
-print("finished",writer.status.rawValue,writer.error as Any)
+guard writer.status == .completed else { fatalError(String(describing:writer.error)) }
+print("finished")

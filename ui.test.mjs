@@ -1112,6 +1112,41 @@ test('Mac 小程序内检测并转换 48k 双声道，仅发送 16k 单声道，
   assert.deepEqual(writes(app), []);
 });
 
+test('Mac 自动熄屏逐档切换，重启恢复，关闭后仍可手动休眠',async()=>{
+  const saved=new Map();
+  const app=await host(saved);
+  const periods=a=>[...a.intervals.values()].map(t=>t.ms).filter(ms=>ms>=10000);
+  for(const [label,seconds] of [['30秒',60],['1分',120],['2分',300],['5分',0],['关',10],['10秒',15],['15秒',30]]){
+    await app.press('自动熄屏 · '+label);
+    const next=await host(saved);
+    for(const scene of [app,next]){
+      assert.deepEqual(periods(scene),seconds?[seconds*1000]:[]);
+      if(!seconds){
+        await scene.press('休眠');assert.equal(scene.hud(),'');
+        await scene.press('唤醒');assert.ok(scene.hud());assert.deepEqual(periods(scene),[]);
+      }
+    }
+    if(seconds){await next.fire(seconds*1000);assert.equal(next.hud(),'');}
+  }
+});
+test('Mac 熄屏设置损坏回退 30 秒，保存失败仍在本次生效',async()=>{
+  const saved=new Map([['lensIdleSeconds.v1',-1]]);
+  saved.set=()=>{throw Error('full')};
+  const app=await host(saved);
+  await app.press('自动熄屏 · 30秒');
+  assert.match(app.mobile(),/熄屏时间仅本次生效/);
+  await app.fire(60000);assert.equal(app.hud(),'');
+});
+test('Mac 短熄屏时间不会截断长语音稿，发送后恢复原时长',async()=>{
+  const text='字'.repeat(124);
+  const app=await simulatedVoice(text,new Map([['lensIdleSeconds.v1',10]]));
+  await app.click();app.say();await app.pause();
+  assert.ok(![...app.intervals.values()].some(t=>t.ms===10000));
+  await app.seconds(25);
+  assert.deepEqual(app.sends(),[['a',text]]);
+  await app.fire(10000);assert.equal(app.hud(),'');
+});
+
 test('Mac 30 秒无操作镜片透明，手机状态可见，首次波轮只唤醒',async()=>{
   for(const key of ['left','right']) {
     const app=await paired();
@@ -1347,7 +1382,7 @@ test('Mac 试头控显示动作，波轮与手势均不录音、不发送，退�
   app.hold(0,40);app.hold(-20,6);app.hold(0,4);
   assert.match(app.hud(),/点头发送.*未执行/);
   app.hold(23,10);
-  assert.match(app.hud(),/抬头显示.*未执行/);
+  assert.match(app.hud(),/抬头亮灭屏.*未执行/);
   await app.click();
   assert.equal(app.requests.some(r=>r.op==='speech'),false);
   assert.deepEqual(writes(app),[]);
@@ -1891,4 +1926,75 @@ test('Mac 校准头控 · 已有记录可沿用基础，最后一步取消回滚
  await reuse(app,'right');await app.right();await app.right();
  assert.equal(saved.get('headProfile.v1').right.threshold,6);
  assert.equal(app.config.audioSources,undefined);assert.deepEqual(writes(app),[]);
+});
+
+test('Mac 慢歪 · 从平视缓慢歪头，停住切一次，慢慢回正后才能反向切换',async()=>{
+ for(const sign of [-1,1]) {
+  const app=await calibrated(true,sign);
+  function sweep(from,to,n) {
+    for(let i=1;i<=n;i++)rollSample(app,from+(to-from)*i/n,0,sign);
+  }
+  sweep(0,-8.2,125);lean(app,-8.2,20,sign);await flush();
+  assert.match(app.hud(),/任务乙/);
+  lean(app,-8.2,180,sign);await flush();assert.doesNotMatch(app.hud(),/最后一个/);
+  sweep(-8.2,0,95);lean(app,0,12,sign);
+  sweep(0,12.2,150);lean(app,12.2,20,sign);await flush();
+  assert.match(app.hud(),/任务甲/);
+  lean(app,12.2,180,sign);await flush();assert.doesNotMatch(app.hud(),/第一个任务/);
+  assert.deepEqual(writes(app),[]);assert.equal(app.config.audioSources,undefined);
+ }
+});
+test('Mac 慢歪 · 第四步缓慢歪到舒服的位置，使用停稳时的幅度而非经过的角度',async()=>{
+ const saved=new Map(),app=await calibrated(true,1,saved);
+ await reuse(app,'right');lean(app,0,16);
+ for(let i=1;i<=125;i++)rollSample(app,-12*i/125);
+ lean(app,-12,18);
+ assert.match(app.hud(),/回正/);
+ lean(app,0,10);await app.press('跳过本步');
+ assert.ok(Math.abs(saved.get('headProfile.v1').right.threshold-9)<0.3);
+ assert.deepEqual(writes(app),[]);
+});
+test('Mac 慢歪 · 三轴低频缓慢移到右侧保持，断流不累计保持时长',async()=>{
+ const app=await calibrated(false);
+ const feed=(r,ms=250)=>{
+   const a=r*Math.PI/180;
+   app.config.clock+=ms;
+   app.config.motion({acceleration:{x:0,y:-9.81*Math.sin(a),z:9.81*Math.cos(a)}});
+ };
+ for(let i=1;i<=20;i++)feed(-8.3*i/20);
+ for(let i=0;i<5;i++)feed(-8.3);
+ await flush();assert.match(app.hud(),/任务乙/);
+ for(let i=0;i<5;i++)feed(0);
+ feed(13);feed(13,900);feed(13);feed(13);await flush();assert.match(app.hud(),/任务乙/);
+ for(let i=0;i<5;i++)feed(0);
+ feed(13);feed(13);feed(13);await flush();assert.match(app.hud(),/任务甲/);
+});
+
+test('Mac 抬头开关屏 · 亮屏时抬头熄屏，保持和单帧回弹不闪烁，回正再抬头唤醒',async()=>{
+ for (const raw of [true,false]) {
+  const app=await calibrated(raw);
+  app.hold(22,raw?4:1);
+  assert.match(app.hud(),/任务甲/);
+  app.hold(22,raw?9:3);await flush();
+  assert.equal(app.hud(),'');
+  app.hold(22,30);app.hold(0,1);app.hold(22,12);await flush();
+  assert.equal(app.hud(),'');
+  app.hold(0,8);app.hold(22,12);await flush();
+  assert.match(app.hud(),/任务甲/);
+  app.hold(22,20);assert.match(app.hud(),/任务甲/);
+  assert.equal(app.config.audioSources,undefined);assert.deepEqual(writes(app),[]);
+ }
+});
+test('Mac 抬头开关屏 · 不打断录音，熄屏保留语音稿并取消自动发送，唤醒不提交',async()=>{
+ const app=await calibrated(true);
+ await app.click();app.hold(22,12);
+ assert.match(app.hud(),/录音中/);
+ app.hold(0,8);app.say();await app.pause();
+ assert.match(app.hud(),/测试说话/);
+ app.hold(0,10);app.hold(22,12);await flush();
+ assert.equal(app.hud(),'');
+ assert.ok(![...app.intervals.values()].some(t=>t.ms===1000));
+ app.hold(0,8);app.hold(22,10);await flush();
+ assert.match(app.hud(),/测试说话/);
+ assert.deepEqual(writes(app),[]);
 });

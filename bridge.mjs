@@ -94,7 +94,7 @@ class CodexConnection {
   }
 
   async initialize() {
-    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.9' }, capabilities: { experimentalApi: true } });
+    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.10' }, capabilities: { experimentalApi: true } });
     this.send({ method: 'initialized' });
   }
 

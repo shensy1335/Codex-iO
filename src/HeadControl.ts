@@ -3,9 +3,19 @@ import { GlassesMotion, codeOf, explain, usable, type Step } from './MotionCheck
 import { storage, timers, type IMUEvent, type IMUComponent, type SensorAxes } from 'rapp';
 
 type Vec = number[];
-type Gesture = 'up' | 'nod' | 'left' | 'right' | 'previous' | 'next';
+export type Direction = 'up' | 'nod' | 'left' | 'right' | 'previous' | 'next';
+type ManualAngles = Partial<Record<Direction,number>>;
+const anglesKey='headAngles.v1';
+// Keep the lower bounds above the neutral / release windows. Each axis
+// must return to centre before the next motion can be armed.
+const angleRanges:Record<Direction,[number,number,number]>={
+  up:[9,35,1], nod:[5.5,18,0.5],
+  left:[12,40,1], right:[12,40,1],
+  previous:[5.5,24,0.5], next:[5.5,24,0.5],
+};
 type Profile = Tuning & { flat: Vec; up: Vec; left: number; frame: string };
 const key = 'headProfile.v1';
+const pausedKey='headPaused.v1';
 const dot = (a: Vec, b: Vec) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
 const cross=(a:Vec,b:Vec)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
 const length = (v: Vec) => Math.sqrt(dot(v,v));
@@ -118,6 +128,9 @@ export class HeadControl {
   private tiltReady=false;
   private fine?:GestureGuide;
   private settings:Tuning={};
+  private manual:ManualAngles={};
+  private anglesLoading?:Promise<void>;
+  private angleWrites=Promise.resolve();
   private rollZero=0;
   private levelAnchor=0;
   get adjusting(){return this.fine?.kind;}
@@ -130,16 +143,77 @@ export class HeadControl {
     return setting?.reverse===this.reverse?setting:undefined;
   }
   private get tiltReference(){return this.origin?undefined:this.rightSetting??this.leftSetting;}
-  private get upThreshold(){
-    const p=this.profile;
-    return p ? Math.asin(Math.max(0.19,Math.sin(angle(p.flat,p.up)*Math.PI/180)*0.60))*180/Math.PI : 11;
+  loadAngles():Promise<void> {
+    return this.anglesLoading??=storage.get<ManualAngles>(anglesKey).then(saved=>{
+      if(!saved || typeof saved!=='object')return;
+      for(const dir of Object.keys(angleRanges) as Direction[]) {
+        const n=saved[dir], [min,max,step]=angleRanges[dir];
+        if(typeof n==='number' && n>=min && n<=max && Number.isInteger(n/step))this.manual[dir]=n;
+      }
+    }).catch(()=>{
+      this.anglesLoading=undefined;
+      throw Error('无法读取头控角度，请重试');
+    });
+  }
+  private degrees(dir:Direction):number {
+    const n=this.manual[dir];
+    if(n!==undefined)return n;
+    switch(dir){
+      case 'up': {
+        const p=this.profile;
+        return p ? Math.asin(Math.max(0.19,Math.sin(angle(p.flat,p.up)*Math.PI/180)*0.60))*180/Math.PI : 11;
+      }
+      case 'nod':return this.settings.nod??7;
+      case 'left':return this.settings.leftTurn??0.38*180/Math.PI;
+      case 'right':return this.settings.rightTurn??0.38*180/Math.PI;
+      case 'previous':return this.leftSetting?.threshold??12;
+      case 'next':return this.rightSetting?.threshold??8;
+    }
+  }
+  private rounded(dir:Direction){return Math.round(this.degrees(dir)*10)/10;}
+  angleLabel(dir:Direction):string {
+    return this.rounded(dir)+'°'+(this.manual[dir]===undefined?'':' · 手动');
+  }
+  adjustAngle(dir:Direction,delta:number):Promise<void> {
+    return this.saveAngles(()=>{
+      const next={...this.manual};
+      if(delta===0)delete next[dir];
+      else {
+        // Start from the value visible to the wearer. A fractional
+        // calibration rounds in the requested direction on the first tap.
+        const [min,max,step]=angleRanges[dir], ticks=this.rounded(dir)/step;
+        const target=(delta>0?Math.floor(ticks)+1:Math.ceil(ticks)-1)*step;
+        next[dir]=Math.min(max,Math.max(min,target));
+      }
+      return next;
+    });
+  }
+  resetAngles():Promise<void> {return this.saveAngles(()=>({}));}
+  private saveAngles(change:()=>ManualAngles):Promise<void> {
+    // Serialize rapid taps. Commit only after a durable write and do not
+    // carry a half-finished movement across a threshold change.
+    const writing=this.angleWrites.then(async()=>{
+      await this.loadAngles();
+      if(this.calibrating || (this.reviewAt && !this.trial))throw Error('请先结束校准或语音确认');
+      const next=change();
+      try {
+        if(Object.keys(next).length)await storage.set(anglesKey,next);
+        else await storage.remove(anglesKey);
+      } catch { throw Error('角度保存失败，已保留原值'); }
+      this.manual=next;
+      this.resetNod();this.resetTilt();this.resetTurn();
+      this.armed=false;
+      this.raised=this.levelForUp=0;
+    });
+    this.angleWrites=writing.catch(()=>undefined);
+    return writing;
   }
   get limits(){
     if(!this.profile || this.calibrating)return '';
     const yaw=this.yaw ?
-      '左转 '+(this.settings.leftTurn??21.8)+'° · 右转 '+(this.settings.rightTurn??21.8)+'°' : '转脸未启用';
-    return '抬头 '+this.upThreshold.toFixed(1)+'° · '+yaw+'\n左歪 '+(this.leftSetting?.threshold??12)+
-      '° · 右歪 '+(this.rightSetting?.threshold??8)+'° · 点头 '+(this.settings.nod??7)+'°';
+      '左转 '+this.rounded('left')+'° · 右转 '+this.rounded('right')+'°' : '转脸未启用';
+    return '抬头 '+this.degrees('up').toFixed(1)+'° · '+yaw+'\n左歪 '+this.rounded('previous')+
+      '° · 右歪 '+this.rounded('next')+'° · 点头 '+this.rounded('nod')+'°';
   }
   private previous?: Profile;
   get canReuse(){return !!this.previous && !this.fine && !this.turning;}
@@ -220,7 +294,9 @@ export class HeadControl {
     this.meter('');
     this.describe();
     this.prompt(save?'已校准 · 可点试头控验证':'已取消校准 · 保留原设置');
-    if(save)void storage.set(key,result).catch(()=>{
+    if(save)void storage.set(key,result).then(()=>{
+      if(this.profile===result && this.paused)return this.savePause(false);
+    }).catch(()=>{
       if(result===this.profile)this.prompt('保存失败 · 本次有效');
     });
   }
@@ -240,7 +316,7 @@ export class HeadControl {
   get yaw() { return this.enabled && !!this.profile?.left && this.hasGyro; }
 
   constructor(private info: (s:string)=>void, private prompt: (s:string)=>void,
-              private perform:(action:Gesture)=>void,private meter:(text:string)=>void) {}
+              private perform:(action:Direction)=>void,private meter:(text:string)=>void) {}
 
   preview(active:boolean) {
     this.trial=active;
@@ -267,18 +343,26 @@ export class HeadControl {
     this.measuringRight=false;this.leftSign=this.yawPeak=0;this.leftThreshold=undefined;
     this.trial=this.centered=false;
     this.paintAt=this.centerSince=this.gyroAt=this.yawAngle=this.yawSign=this.speed=0;
-    this.meter('');
     this.stream?.stop();
     this.stream=undefined;
     this.profile = this.flat = this.up = this.stable = undefined;
     this.calibrating = this.hasGyro = this.armed = false;
+    this.meter('');
     this.lastGyro = this.last = this.raised = this.levelForUp = this.ignoreUntil = 0;
     this.review(false);
   }
+  private paused=false;
+  private async savePause(paused:boolean){
+    this.paused=paused;
+    try {
+      if(paused)await storage.set(pausedKey,true);
+      else await storage.remove(pausedKey);
+    } catch {this.prompt('开关状态仅本次有效 · 保存失败');}
+  }
   disable() {
     this.stop();
-    this.info('头控已关闭 · 可用波轮唤醒');
-    return storage.remove(key);
+    this.info('头控已关闭 · 已保留校准');
+    return this.savePause(true);
   }
   private fail(message:string) {
     const active = this.calibrating;
@@ -288,7 +372,7 @@ export class HeadControl {
   }
   private guide(message:string) { this.info(message); this.prompt(message); }
 
-  async start(learn=false) {
+  async start(learn=false,manual=false) {
     const previous=learn ? (this.calibrating ? this.previous : this.profile) : undefined;
     const priorOrigin=this.calibrating?this.priorOrigin:this.origin;
     this.stop();
@@ -297,8 +381,14 @@ export class HeadControl {
     this.calibrating = learn;
     let step:Step='STORE';
     try {
-      const stored = learn ? null : await storage.get<Profile>(key);
-      if (id !== this.version || (!learn && !stored)) return;
+      const [stored,paused] = await Promise.all([learn?null:storage.get<Profile>(key),storage.get<boolean>(pausedKey),this.loadAngles()]);
+      if (id!==this.version)return;
+      this.paused=paused===true;
+      if(!learn && !manual && this.paused){this.info('头控已关闭 · 已保留校准');return;}
+      if(!learn && !stored){
+        this.info('暂无头控记录 · 开启后请完成校准');
+        return 'missing';
+      }
       const stream=new GlassesMotion((a,g)=>{
         if(id!==this.version)return;
         if(g)this.gyro(g);
@@ -329,12 +419,13 @@ export class HeadControl {
         this.settings=tuning(stored);
         this.rollZero=this.tiltReference?.zero??0;
         this.describe();
+        if(manual && this.paused)await this.savePause(false);
       } else this.fail('眼镜传感器已变化 · 请重新校准');
     } catch (e) { if(id===this.version)this.fail(explain(step,codeOf(e))); }
   }
   private describe() {
     this.info(this.yaw ? '抬头亮灭屏 · 歪头切任务 · 右转脸说话 · 左转脸取消' :
-      '抬头亮灭屏 · 歪头切任务 · 左右头控不可用，请用波轮');
+      '抬头亮灭屏 · 歪头切任务 · 左右头控不可用，请用拨轮');
   }
   private advanceTurn(sign=0) {
     // Turn angles are integrated in the sensor frame. The first measured side
@@ -366,7 +457,7 @@ export class HeadControl {
   }
   private show(text:string,force=false) {
     const now=Date.now();
-    if(!force && now>=this.paintAt && now-this.paintAt<90)return;
+    if(!force && now>=this.paintAt && now-this.paintAt<180)return;
     this.paintAt=now;
     this.meter(text);
   }
@@ -444,7 +535,7 @@ export class HeadControl {
     const degrees=Math.abs(this.yawAngle);
     if(degrees>90) {
       this.recenter();
-      this.show('转动过大 · 面向正前方\n按下波轮重新归零',true);
+      this.show('转动过大 · 面向正前方\n按下拨轮重新归零',true);
       return;
     }
     if(this.measuringRight && this.leftSign && this.yawAngle*this.leftSign>5) {
@@ -490,7 +581,7 @@ export class HeadControl {
       return;
     }
     const drop=this.baseline-pitch;
-    const trigger=this.settings.nod??7;
+    const trigger=this.degrees('nod');
     if(this.down) {
       const age=now-this.down;
       if(age>1350 || drop< -7 || drop>34){this.resetNod();return;}
@@ -534,7 +625,7 @@ export class HeadControl {
     this.levelSince=0;
     if(!this.tiltReady)return;
     const side=Math.sign(relative);
-    const threshold=right?(this.rightSetting?.threshold??8):(this.leftSetting?.threshold??12);
+    const threshold=this.degrees(right?'next':'previous');
     const hysteresis=this.tiltSide===side?1.2:0;
     if(magnitude<threshold-0.05-hysteresis || magnitude>38 ||
        magnitude<(right || this.leftSetting?slope:slope*1.45)) {
@@ -584,7 +675,7 @@ export class HeadControl {
       const lean=roll-this.rollZero;
       const turn=this.yaw ? '转头 '+(this.yawAngle*p.left>=0?'左':'右')+Math.abs(this.yawAngle).toFixed(1)+'°' : '转脸未启用';
       this.show((deg>=0?'抬头 ':'低头 ')+Math.abs(deg).toFixed(1)+'°  /  '+turn+'\n'+
-        (lean>=0?'左歪 ':'右歪 ')+Math.abs(lean).toFixed(1)+'° / '+(lean>=0?this.leftSetting?.threshold??12:this.rightSetting?.threshold??8)+'° · 相对起始');
+        (lean>=0?'左歪 ':'右歪 ')+Math.abs(lean).toFixed(1)+'° / '+this.rounded(lean>=0?'previous':'next')+'° · 相对起始');
     }
     this.detectNod(deg,roll,now,delta);
     this.detectTilt(deg,roll,now);
@@ -593,7 +684,8 @@ export class HeadControl {
       if(!this.levelForUp)this.levelForUp=now;
       if(now-this.levelForUp>=120)this.armed=true;
     } else this.levelForUp=0;
-    if (this.armed && straight && pitch>Math.max(0.19,dot(up,axis)*0.60)) {
+    const raisedEnough=this.manual.up===undefined ? pitch>Math.max(0.19,dot(up,axis)*0.60) : deg>=this.manual.up-0.05;
+    if (this.armed && straight && raisedEnough) {
       if(!this.raised)this.raised=now;
       else if (now-this.raised>=230) {this.armed=false;this.perform('up');}
     } else this.raised=0;
@@ -647,8 +739,7 @@ export class HeadControl {
     }
     // A deliberate left excursion cancels early. Right needs a return to centre.
     const left=this.profile?.left===Math.sign(this.peak);
-    const degrees=left?this.settings.leftTurn:this.settings.rightTurn;
-    const threshold=degrees===undefined?0.38:degrees*Math.PI/180;
+    const threshold=this.degrees(left?'left':'right')*Math.PI/180;
     if(amplitude>=threshold && age>=100 && (left || (age>=260 && Math.abs(this.turn)<0.14))) {
       this.resetTurn();
       this.ignoreUntil=now+1100;

@@ -11,6 +11,9 @@ const read = { op: 'read', threadId };
 const send = { op: 'send', threadId, text: '  继续  ' };
 const enqueue = { ...send, delivery: 'queue', operationId: randomUUID() };
 const receipt = { op: 'receipt', threadId, operationId: enqueue.operationId };
+const steer = { ...send, op:'steer', delivery:'steer', expectedTurnId:'live-turn', operationId:randomUUID() };
+const steerReceipt = { ...receipt, operationId:steer.operationId };
+const steered = { steered:true, turnId:steer.expectedTurnId };
 
 // Use an actual TLS/WebSocket listener, but never start or contact desktop Codex.
 function bridgeTest(name, check, options = { delivery: 'direct' }) {
@@ -24,8 +27,10 @@ function bridgeTest(name, check, options = { delivery: 'direct' }) {
         this.calls.push({ method, params });
         switch (method) {
           case 'thread/list': return { data: this.threads };
-          case 'thread/read': return { thread: { id: params.threadId, status: this.status } };
+          case 'thread/read': return { thread: { id: params.threadId, status: this.status, path:this.path } };
           case 'thread/turns/list':
+            await this.beforeTurns?.();
+            if (this.latest) return {data:[this.latest]};
             return { data: [{ id: 'past-turn', clientTurnId: 'past-client-turn', status: 'completed', items: [
               { type: 'userMessage', content: [{ type: 'text', text: '检查任务' }] },
               { type: 'agentMessage', text: '已检查' },
@@ -46,6 +51,9 @@ function bridgeTest(name, check, options = { delivery: 'direct' }) {
             await this.beforeResume?.();
             return { thread: { id: params.threadId, status: this.status } };
           case 'turn/start': return { turn: { id: 'new-turn' } };
+          case 'turn/steer':
+            if (this.steerError) throw this.steerError;
+            return { turnId: this.wrongReceipt ? 'other' : params.expectedTurnId };
           default: throw new Error('Unexpected method: ' + method);
         }
       },
@@ -74,6 +82,7 @@ function bridgeTest(name, check, options = { delivery: 'direct' }) {
         const paired = await request({ op: 'pair', token: server.token });
         assert.ok(paired.result);
         assert.equal(paired.result.delivery, options.delivery ?? 'queue');
+        assert.equal(paired.result.steerAvailable, options.delivery !== 'direct');
         assert.equal(paired.result.createAvailable, Boolean(options.newChats));
         assert.equal(paired.result.desktopSpeech, Boolean(options.transcribe));
       }
@@ -213,6 +222,149 @@ queueTest('队列 · 配对声明投递方式，仅接受显式确认队列的�
   assert.ok((await request({ ...enqueue, text: '字'.repeat(1501) })).error);
   assert.equal(fake.calls.some(c => c.method === 'thread/queue/add'), false);
 });
+
+function liveTurn(fake) {
+  fake.status = { type:'active', activeFlags:[] };
+  fake.latest = { id:steer.expectedTurnId, status:'inProgress', items:[] };
+}
+
+bridgeTest('插话 · 旧直发不能处理插话，也不会误开新轮次', async ({fake,connect}) => {
+  const {request} = await connect();
+  liveTurn(fake);
+  assert.ok((await request(steer)).error);
+  assert.deepEqual(fake.calls.map(c=>c.method),['thread/list']);
+});
+
+queueTest('插话 · 已有排队也直接补充当前轮，重连核对及重放不写第二次', async ({fake,connect}) => {
+  const {request} = await connect();
+  liveTurn(fake);
+  fake.queue.push({id:'pending'});
+  assert.deepEqual((await request(steer)).result,steered);
+  fake.status = {type:'idle'};
+  const next = await connect();
+  assert.deepEqual((await next.request(steerReceipt)).result,{state:'done',result:steered});
+  assert.deepEqual((await next.request(steer)).result,steered);
+  for (const change of [{text:'改动'},{expectedTurnId:'new-turn'},{op:'send',delivery:'queue'}]) {
+    assert.match((await next.request({...steer,...change})).error,/重复操作/);
+  }
+  assert.deepEqual(fake.calls.filter(c=>c.method==='turn/steer'),[{
+    method:'turn/steer',params:{threadId, expectedTurnId:steer.expectedTurnId,
+      clientUserMessageId:steer.operationId, input:[{type:'text',text:'继续',text_elements:[]}]},
+  }]);
+  assert.ok(!fake.calls.some(c=>c.method.startsWith('thread/queue/')));
+  assert.deepEqual(fake.queue,[{id:'pending'}]);
+});
+
+queueTest('插话 · 仅可向已列出且轮次一致的运行任务提交，审批待答和过期状态均保留草稿',async ({fake,connect})=>{
+  const unlisted = await connect('paired');
+  liveTurn(fake);
+  assert.ok((await unlisted.request(steer)).error);
+  const {request} = await connect();
+  for (const change of [{threadId:'other'},{delivery:'queue'},{op:'send'},{operationId:'bad'},
+    {expectedTurnId:' '},{expectedTurnId:1},{expectedTurnId:undefined},{expectedTurnId:'old'},
+    {text:'  '},{text:'字'.repeat(1501)}]) assert.ok((await request({...steer,...change})).error);
+  for (const flag of ['waitingOnApproval','waitingOnUserInput']) {
+    fake.status.activeFlags=[flag];
+    assert.match((await request(steer)).error,/等待审批|等待回答/);
+  }
+  liveTurn(fake);
+  for(const type of ['systemError','idle']) {
+    fake.status={type};
+    assert.ok((await request(steer)).error);
+  }
+  for(const change of [{status:'completed'},{status:'failed'},{status:'interrupted'},{completedAt:1}]) {
+    liveTurn(fake);
+    Object.assign(fake.latest,change);
+    assert.ok((await request(steer)).error);
+  }
+  assert.equal((await request(steerReceipt)).result.state,'missing');
+  assert.ok(!fake.calls.some(c=>c.method==='turn/steer' || c.method==='thread/queue/add'));
+});
+
+queueTest('插话 · 明确拒绝时不排队，超时或回执错轮时禁止再次投递',async ({fake,connect})=>{
+  const {request} = await connect();
+  liveTurn(fake);
+  for (const message of ['thread not found: fixture-a','no active turn to steer','expected active turn id old but found new']) {
+    fake.steerError = new Error(message);
+    const rejected=await request(steer);
+    assert.match(rejected.error,/草稿已保留/);
+    assert.ok(!rejected.uncertain);
+    assert.equal((await request(steerReceipt)).result.state,'missing');
+  }
+  for (const error of [new Error('Codex 请求超时 (turn/steer)'),new Error('connection lost'),undefined]) {
+    fake.steerError = error;
+    fake.wrongReceipt = true;
+    const operationId=randomUUID();
+    assert.equal((await request({...steer,operationId})).uncertain,true);
+    assert.equal((await request({...steer,operationId})).uncertain,true);
+    assert.equal((await request({...steerReceipt,operationId})).result.state,'unknown');
+  }
+  assert.equal(fake.calls.filter(c=>c.method==='turn/steer').length,6);
+  assert.ok(!fake.calls.some(c=>c.method==='thread/queue/add'));
+});
+
+queueTest('插话 · 独立观察进程只在生命周期仍运行时尝试一次，外部写入进程不可达不排队',async ({fake,connect})=>{
+  const {mkdtemp,rm,writeFile}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const dir=await mkdtemp(join(tmpdir(),'io-observer-'));
+  try {
+    const {request}=await connect();
+    liveTurn(fake);
+    fake.status={type:'notLoaded'};
+    fake.latest.status='interrupted';
+    fake.path=join(dir,'fixture.jsonl');
+    fake.steerError=Error('thread not found: fixture-a');
+    assert.ok((await request(steer)).error);
+    const marker=type=>JSON.stringify({type:'event_msg',timestamp:new Date().toISOString(),payload:{type,turn_id:steer.expectedTurnId}});
+    await writeFile(fake.path,marker('task_started'));
+    const denied=await request(steer);
+    assert.match(denied.error,/无法向此任务插话/);
+    assert.ok(!denied.uncertain);
+    await writeFile(fake.path,[marker('task_started'),marker('task_complete')].join('\n'));
+    assert.match((await request(steer)).error,/当前轮次已结束/);
+    assert.equal(fake.calls.filter(c=>c.method==='turn/steer').length,1);
+    assert.ok(!fake.calls.some(c=>c.method==='thread/queue/add'));
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+queueTest('插话 · 重新检查状态期间离线时放弃投递',async ({fake,connect})=>{
+  const first=await connect(), second=await connect();
+  liveTurn(fake);
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  fake.beforeTurns=()=>{entered.resolve();return release.promise;};
+  first.socket.send(JSON.stringify({id:3,...steer}));
+  await entered.promise;
+  try {
+    assert.deepEqual((await second.request(steerReceipt)).result,{state:'pending'});
+    const closed=once(first.socket,'close');
+    first.socket.close();
+    await closed;
+  } finally { release.resolve(); }
+  await setImmediate();
+  assert.equal((await second.request(steerReceipt)).result.state,'missing');
+  assert.ok(!fake.calls.some(c=>c.method==='turn/steer' || c.method==='thread/queue/add'));
+});
+
+const writer={ calls:[], async call(method,params) {
+  this.calls.push(method);
+  if(method==='thread/read')return {thread:{id:params.threadId,status:{type:'active',activeFlags:[]}}};
+  if(method==='thread/turns/list')return {data:[{id:steer.expectedTurnId,status:'inProgress',items:[]}]};
+  if(method==='turn/steer'){
+    if(this.fail)throw Error('response lost');
+    return {turnId:params.expectedTurnId};
+  }
+  throw Error('unexpected writer method');
+}};
+bridgeTest('插话 · 自建会话向原写入进程核对并投递，回执丢失不得换进程补发',async ({fake,connect})=>{
+  const {request}=await connect();
+  assert.equal((await request(read)).result.task,'running');
+  assert.deepEqual((await request(steer)).result,steered);
+  writer.fail=true;
+  assert.equal((await request({...steer,operationId:randomUUID()})).uncertain,true);
+  assert.equal(writer.calls.filter(m=>m==='turn/steer').length,2);
+  assert.ok(fake.calls.every(c=>['thread/list','thread/queue/list'].includes(c.method)));
+},{newChats:{describe:()=>undefined,writerFor:id=>id===threadId?writer:undefined}});
 
 queueTest('队列 · 提交原会话和 UUID，入队与消费不覆盖真实任务状态', async ({ fake, connect }) => {
   const { request } = await connect();
@@ -442,3 +594,27 @@ test('Mac 独立重连凭据跨进程有效，忘记后失效，原始凭据不�
   await pair({device:r.device},true);
   assert.deepEqual(await readdir(dir),[]);
 });
+bridgeTest('插话 · 普通稿送达前任务已启动时保留草稿，不排队不插话',async({fake,connect})=>{
+  const {request}=await connect('listed');
+  fake.status={type:'active',activeFlags:[]};
+  fake.latest={id:'new-turn',status:'inProgress',items:[]};
+  const state=(await request(read)).result;
+  assert.equal(state.steerReady,true);
+  const reply=await request({...enqueue,requireIdle:true});
+  assert.match(reply.error,/任务已开始/);
+  assert.ok(!fake.calls.some(c=>['thread/queue/add','turn/start','turn/steer'].includes(c.method)));
+},{delivery:'queue'});
+bridgeTest('完成后补发 · 核对原轮次、状态和队列，回执重放不重复提交',async({fake,connect})=>{
+ const {request}=await connect('listed');
+ const message={...enqueue,requireIdle:true,expectedTurnId:'past-turn'};
+ for(const latest of [{id:'other',status:'completed'},{id:'past-turn',status:'failed'},{id:'past-turn',status:'inProgress'}]){
+  fake.latest={...latest,items:[]};
+  assert.ok((await request({...message,operationId:randomUUID()})).error);
+ }
+ fake.latest=undefined;assert.ok((await request({...message,requireIdle:false})).error);
+ assert.equal(fake.queue.length,0);
+ const result=(await request(message)).result;
+ assert.equal(result.queued,true);assert.deepEqual((await request(message)).result,result);
+ assert.ok((await request({...message,expectedTurnId:'other'})).error);
+ assert.equal(fake.queue.length,1);
+},{delivery:'queue'});

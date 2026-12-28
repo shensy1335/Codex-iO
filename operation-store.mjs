@@ -31,6 +31,10 @@ export function createOperationStore(directory) {
   }
   function restored(record) {
     if (record.state !== 'done') throw unknown(record.createdThreadId);
+    if (record.kind === 'steer') {
+      if (!hasId(record.turnId)) throw unknown();
+      return {steered:true, turnId:record.turnId};
+    }
     if (record.kind === 'send') {
       if (!hasId(record.queuedSubmissionId)) throw unknown();
       return {queued:true, queuedSubmissionId:record.queuedSubmissionId};
@@ -55,7 +59,10 @@ export function createOperationStore(directory) {
         await write(id,record);
       });
       accepted = true;
-      if (record.kind === 'create') {
+      if (record.kind === 'steer') {
+        if (!result?.steered || result.turnId !== data.expectedTurnId) throw unknown();
+        record.turnId = result.turnId;
+      } else if (record.kind === 'create') {
         record.createdThreadId = result.thread.id;
         record.turnId = result.turnId;
       } else record.queuedSubmissionId = result.queuedSubmissionId;
@@ -77,7 +84,13 @@ export function createOperationStore(directory) {
   return {
     async run(id,data,fn) {
       check(id);
-      const key = createHash('sha256').update(JSON.stringify([id,data.kind,data.threadId,data.text])).digest('hex');
+      // Keep the original send/create fingerprint for existing installations.
+      const fields = [id,data.kind,data.threadId,data.text];
+      if (data.kind === 'steer' || (data.kind === 'send' && data.expectedTurnId!==undefined)) {
+        if (!hasId(data.expectedTurnId)) throw new Error('插话缺少轮次标识');
+        fields.push(data.expectedTurnId);
+      }
+      const key = createHash('sha256').update(JSON.stringify(fields)).digest('hex');
       const running = active.get(id);
       if (running) {
         if (running.key !== key) throw new Error('重复操作与原任务不符');

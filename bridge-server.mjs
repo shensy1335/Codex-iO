@@ -1,5 +1,9 @@
+import { openOutbox } from './mac-outbox.mjs';
+import { questionReplies } from './question-replies.mjs';
+import { withSteers, codexInput, visibleMessages, titleWithoutHint, limit } from './one-page.mjs';
 import { mkdirSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { createHmac, randomBytes, timingSafeEqual, X509Certificate } from 'node:crypto';
 import { createServer } from 'node:https';
 import selfsigned from 'selfsigned';
@@ -10,6 +14,20 @@ import { createOperationStore } from './operation-store.mjs';
 const listOptions = { limit: 24, sortKey: 'updated_at', modelProviders: [], sourceKinds: ['vscode', 'appServer', 'cli'] };
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const uncertain = () => Object.assign(new Error('提交结果未知，请先核对会话历史'), { uncertain: true });
+const turnChanged = () => new Error('当前轮次已结束或已变化，未插话，草稿已保留');
+// Only definite server rejections allow the user to make another attempt.
+// Any transport failure, unrecognized error or bad receipt is ambiguous.
+function steerFailure(error) {
+  if (error?.uncertain) return uncertain();
+  const message = error?.message ?? '';
+  if (/no active turn|turn (?:is not (?:running|active)|id mismatch|has ended)|expected active turn id .*? but found |expectedTurnId .*?match/iu.test(message)) {
+    return turnChanged();
+  }
+  if (/thread (?:not found|is not loaded|not loaded)|no such thread|unknown thread|active writer|thread writer|(?:cannot|can't|unable to) steer|not steerable|method not found|unsupported method|unknown method/iu.test(message)) {
+    return new Error('当前 Mac 无法向此任务插话，未排队，草稿已保留');
+  }
+  return uncertain();
+}
 function operationKey(id) {
   if (typeof id !== 'string' || !uuid.test(id)) throw new Error('无效的操作标识');
   return id.toLowerCase();
@@ -24,8 +42,8 @@ export const friendlyError = (error) => {
 };
 
 export async function createBridgeServer(codex, {
-  host = '127.0.0.1', port = 0, shared = false, delivery = 'queue',
-  operationStore = createOperationStore(), newChats, transcribe, speechIssue, identity, deviceDir, manageClose=true,
+  host = '127.0.0.1', port = 0, shared = false, delivery = 'queue', onePage=false,
+  operationStore = createOperationStore(), newChats, transcribe, speechIssue, identity, deviceDir, outboxDir, manageClose=true,
 } = {}) {
   if (!['queue', 'direct'].includes(delivery)) throw new Error('不支持的投递方式');
   const certificates = identity ?? await selfsigned.generate([{ name: 'commonName', value: host }], {
@@ -82,32 +100,120 @@ export async function createBridgeServer(codex, {
     return { queueAvailable: false, queuePending: false };
   }
 
-  async function inspect(threadId, limit) {
-    const [{ thread }, { data: turns }, queue] = await Promise.all([
-      codex.call('thread/read', { threadId }),
-      codex.call('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'summary' }),
-      queueState(threadId),
+  const writerFor = threadId => newChats?.writerFor?.(threadId) ?? codex;
+  async function readTurns(threadId, limit, connection) {
+    const [{ thread }, { data: turns }] = await Promise.all([
+      connection.call('thread/read', { threadId }),
+      connection.call('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'summary' }),
     ]);
     if (thread.id !== threadId) throw new Error('会话已变更，请刷新');
     const markers = {};
     const task = await taskStatus(thread, turns[0], markers);
-    return { thread, turns, task, queue, timing: turnTime(task, turns[0], markers) };
+    return { thread, turns, task, timing: turnTime(task, turns[0], markers) };
   }
 
-  async function enqueue(threadId, text, operationId, isConnected) {
-    const { thread, task, queue } = await inspect(threadId, 1);
+  // The compact turn view omits user messages added via turn/steer.
+  // Inspect completed, marked replies once, never pull full tool transcripts
+  // on each five-second poll. Keep only the visible text items, in RAM.
+  const briefs=new Map();
+  async function includeSteers(threadId,turns) {
+    if(!onePage)return turns;
+    const expanded=new Map();
+    const keys=turns.map(turn=>{
+      if(turn.status!=='completed')return;
+      const last=turn.items.findLast(item=>item.type==='agentMessage');
+      if(!last || !/^\s*(?:\*\*)?【摘要】/u.test(last.text))return;
+      const compact=withSteers(turn);
+      if(compact){expanded.set(turn,compact);return;}
+      return JSON.stringify([threadId,turn.id,last.id]);
+    });
+    const need=keys.findLastIndex(key=>key && !briefs.has(key));
+    if(need>=0){
+      const writer=writerFor(threadId);
+      try {
+        const full=await writer.call('thread/turns/list',{threadId,limit:need+1,sortDirection:'desc',itemsView:'full',deferImages:true});
+        for(const [i,turn] of turns.entries()){
+          const key=keys[i];
+          if(!key||briefs.has(key))continue;
+          const row=full.data.find(t=>t.id===turn.id && t.status==='completed');
+          if(!row)continue;
+          const items=row.items.filter(x=>x.type==='userMessage' || x.type==='agentMessage' && x.phase!=='commentary');
+          const last=items.at(-1);
+          if(last?.type!=='agentMessage'||last.text!==turn.items.findLast(x=>x.type==='agentMessage')?.text)continue;
+          if(briefs.size>=12)briefs.delete(briefs.keys().next().value);
+          briefs.set(key,items.filter(x=>x.type==='userMessage'||x===last).map(x=>x.type==='userMessage'
+            ? {type:x.type,clientId:x.clientId,content:x.content.filter(p=>p.type==='text')} : x));
+        }
+      }catch{ /* Keep the ordinary summary view if this optional read fails. */ }
+    }
+    return turns.map((turn,i)=>expanded.get(turn)??(briefs.has(keys[i])?{...turn,items:briefs.get(keys[i])}:turn));
+  }
+
+  async function inspect(threadId, limit) {
+    const writer=writerFor(threadId);
+    let [state, queue] = await Promise.all([readTurns(threadId, limit, writer), queueState(threadId)]);
+    // Immediately after turn/start, even the owner can briefly report an
+    // incomplete 'interrupted' snapshot. Only repeat reads, never submissions.
+    for(const delay of [40,120,240]){
+      const latest=state.turns[0];
+      if(writer===codex || latest?.completedAt!=null || !['idle','active'].includes(state.thread.status?.type))break;
+      if(latest?.status==='inProgress' && state.thread.status.type==='active')break;
+      if(latest && !['interrupted','inProgress'].includes(latest.status))break;
+      await pause(delay);
+      if(writer!==writerFor(threadId))break;
+      state=await readTurns(threadId,limit,writer);
+    }
+    return { ...state, queue };
+  }
+
+  async function steer(threadId, text, operationId, expectedTurnId, isConnected, startWrite, summary=true) {
+    // Pin the writer before checking state. No queue lookup or fallback to a
+    // different writer, even if this writer disappears after the write.
+    const writer = writerFor(threadId);
+    const { thread, turns, task } = await readTurns(threadId, 1, writer);
+    if (task === 'approval') throw new Error('等待审批，请在电脑处理');
+    if (task === 'input') throw new Error('等待回答，请在电脑处理');
+    const latest = turns[0];
+    // Independent observers can report an active desktop turn as interrupted.
+    // In that case taskStatus also requires recent lifecycle markers.
+    const observed = thread.status?.type === 'notLoaded' && latest?.status === 'interrupted';
+    if (!['active', 'notLoaded'].includes(thread.status?.type) || task !== 'running' ||
+        latest?.id !== expectedTurnId || latest.completedAt != null ||
+        (latest.status !== 'inProgress' && !observed)) throw turnChanged();
+    if (!isConnected() || writerFor(threadId) !== writer) throw new Error('会话或连接已变更，请刷新后重试');
+    let receipt;
+    startWrite?.();
+    try {
+      receipt = await writer.call('turn/steer', {
+        threadId, expectedTurnId, clientUserMessageId: operationId,
+        input: codexInput(text,onePage && summary),
+      });
+    } catch (error) {
+      throw steerFailure(error);
+    }
+    if (receipt?.turnId !== expectedTurnId) throw uncertain();
+    return { steered: true, turnId: expectedTurnId };
+  }
+
+  async function enqueue(threadId, text, operationId, isConnected, requireIdle, expectedTurnId, startWrite, summary=true) {
+    const { thread, task, queue, turns } = await inspect(threadId, 1);
     if (task === 'approval') throw new Error('等待审批，请在电脑处理');
     if (task === 'input') throw new Error('等待回答，请在电脑处理');
     if (thread.status?.type === 'systemError') throw new Error('会话异常，请在电脑检查');
+    if (requireIdle && ['running','inProgress'].includes(task)) throw new Error('任务已开始，未排队 · 请重新确认输入');
+    if (expectedTurnId!==undefined &&
+        (!requireIdle || !['completed','question'].includes(task) || turns[0]?.id!==expectedTurnId ||
+         turns[0]?.status!=='completed')) throw new Error('原轮次已变化，草稿已保留');
     if (!queue.queueAvailable) throw new Error('无法检查桌面队列，草稿已保留');
     if (queue.queuePending) throw new Error('已有消息排队，请等桌面端接收');
     if (!isConnected()) throw new Error('会话或连接已变更，请刷新后重试');
     // The owner may consume the submission before the response arrives. Never
     // infer failure from an empty queue or retry a write after a lost receipt.
     let receipt;
+    startWrite?.();
     try {
       receipt = await codex.call('thread/queue/add', {
-        threadId, clientUserMessageId: operationId, input: [{ type: 'text', text, text_elements: [] }],
+        threadId, clientUserMessageId: operationId, input: codexInput(text,onePage && summary),
       });
     } catch {
       throw uncertain();
@@ -127,6 +233,32 @@ export async function createBridgeServer(codex, {
     finally { sending.delete(threadId); }
   }
 
+  const outbox=outboxDir && delivery==='queue' ? openOutbox({
+    directory:outboxDir,
+    async attempt(item,start,alive){
+      const {thread:id,text,turn,id:op}=item;
+      if(item.state==='queued')return (await readTurns(id,5,writerFor(id))).turns;
+      return serialize(id,async()=>{
+        const state=await inspect(id,1);
+        if(!alive() || ['approval','input','syncing','unknown'].includes(state.task) ||
+          state.thread.status?.type==='systemError')return;
+        // A stale/absent turn can never steer an unrelated new execution.
+        if(turn && !item.queueOnly && state.task==='running' && state.turns[0]?.id===turn &&
+           state.thread.status?.type==='active' && state.turns[0].status==='inProgress'){
+          try{return await steer(id,text,op,turn,alive,start,item.summary);}
+          catch(error){
+            if(error.uncertain)throw error;
+            if(error.message==='当前 Mac 无法向此任务插话，未排队，草稿已保留' ||
+              error.message===turnChanged().message)return {rejected:true};
+            throw error;
+          }
+        }
+        if(!state.queue.queueAvailable || state.queue.queuePending)return;
+        return enqueue(id,text,op,alive,false,undefined,start,item.summary);
+      });
+    },
+  }):undefined;
+  const questions=questionReplies({writerFor,store:operationStore,inspect,serialize});
   async function action(request, socket, client) {
     if(request.op==='forgetDevice') {
       if(client.device && deviceDir) {
@@ -159,8 +291,10 @@ export async function createBridgeServer(codex, {
       const result = await codex.call('thread/list', listOptions);
       if (client.version !== version) throw new Error('列表已刷新');
       client.ids = new Set(result.data.map(thread => thread.id));
+      client.menus.clear();
       return result.data.map(thread => {
-        const title = (thread.name || thread.preview || '未命名会话').replace(/\s+/gu, ' ').slice(0, 90);
+        const raw=thread.name || thread.preview || '未命名会话';
+        const title=limit((onePage?titleWithoutHint(raw):raw).replace(/\s+/gu,' '),90);
         const projectLabel = newChats?.describe(thread);
         return { id: thread.id, title, projectLabel };
       });
@@ -168,46 +302,77 @@ export async function createBridgeServer(codex, {
     const threadId = request.threadId;
     if (!client.ids.has(threadId)) throw new Error('请先刷新并选择会话');
     const isConnected = () => socket.readyState === 1 && client.ids.has(threadId);
+    if(request.op==='answer' && delivery==='queue') {
+      return questions.answer(request,isConnected,client.menus.get(threadId));
+    }
+    // Clients predating the toggle keep their existing per-message default.
+    const summary=request.summary!==false;
+    if(request.op==='deliver' && outbox){
+      if(request.confirmed!==true || typeof request.text!=='string' || !request.text.trim() ||
+         request.text.length>1500 || (request.expectedTurnId!=null && (typeof request.expectedTurnId!=='string' ||
+         !request.expectedTurnId.trim() || request.expectedTurnId.length>256)))throw Error('语音稿未确认或格式错误');
+      if(!isConnected())throw Error('原会话已断开');
+      const id=operationKey(request.operationId);
+      try{outbox.accept(id,threadId,request.text.trim(),request.expectedTurnId,summary);}
+      catch{throw Error('Mac 未保存，请保留本机草稿');}
+      // Fast direct writes can report a receipt straight away. The worker
+      // continues independently if the phone goes offline or Codex is busy.
+      await Promise.race([outbox.drain(threadId),pause(650)]);
+      return {mac:outbox.get(threadId,id)};
+    }
     if (request.op === 'receipt') {
+      const stored=outbox?.get(threadId,operationKey(request.operationId));
+      if(stored)return {state:'done',result:{mac:stored}};
       const receipt = await operationStore.lookup(operationKey(request.operationId), threadId);
       const createdId = receipt.result?.thread?.id;
       if (receipt.state === 'done' && createdId && isConnected()) client.ids.add(createdId);
       return receipt;
     }
     if (request.op === 'read') {
-      const { turns, task, queue, timing } = await inspect(threadId, 5);
+      const writer=writerFor(threadId);
+      const state=await inspect(threadId, 5);
+      const {thread,turns,task,queue,timing}=state;
+      let prompt;
+      if(delivery==='queue' && request.choices===true && isConnected()){
+        prompt=await questions.prompt(threadId,state,writer).catch(()=>undefined);
+        if(prompt)client.menus.set(threadId,prompt);else client.menus.delete(threadId);
+      }
       if (!isConnected()) throw new Error('会话或连接已变更，请刷新后重试');
       const latest = turns[0];
-      const messages = turns.toReversed().flatMap(turn => turn.items.flatMap(item => {
-        if (item.type === 'userMessage') return [{ role: '你', text: item.content.filter(part => part.type === 'text').map(part => part.text).join('\n').slice(0, 1000) }];
-        if (item.type === 'agentMessage') {
-          const questions = item.questions?.map(question => question.title).join(' ') || '';
-          return [{ role: 'Codex', text: [questions, item.text].filter(Boolean).join(' ').slice(0, 2400) }];
-        }
-        return [];
-      })).filter(message => message.text.trim()).slice(-8);
+      const history=await includeSteers(threadId,turns);
+      if (!isConnected()) throw new Error('会话或连接已变更，请刷新后重试');
+      const messages = visibleMessages(history,onePage);
+      if(outbox && request.outbox===true)outbox.observe(threadId,history);
       return {
+        ...(prompt?{prompt}:{}),
+        steerReady: task==='running' && thread.status?.type==='active' && latest?.status==='inProgress',
+        ...(outbox && request.outbox===true ? {outbox:outbox.list(threadId)}:{}),
         messages, task, timing, status: latest?.status ?? 'idle', latestTurnId: latest?.id ?? null,
         latestClientTurnId: latest?.clientTurnId ?? null,
         // Queue submissions persist their ID on the user item, independently of clientTurnId.
-        recentTurns: turns.map(turn => ({
+        recentTurns: history.map(turn => ({
           id: turn.id, clientTurnId: turn.clientTurnId ?? null,
           userClientIds: turn.items.filter(i => i.type === 'userMessage' && i.clientId).map(i => i.clientId),
         })), ...queue,
       };
     }
-    if (!['send', 'create'].includes(request.op) || typeof request.text !== 'string') throw new Error('无效请求');
+    if (!['send', 'create', 'steer'].includes(request.op) || typeof request.text !== 'string') throw new Error('无效请求');
     const text = request.text.trim();
     if (!text || text.length > 1500) throw new Error('消息须为 1 至 1500 字符');
     if (delivery === 'queue') {
-      if (request.delivery !== 'queue') throw new Error('请升级小程序并确认队列投递');
-      const operationId = operationKey(request.operationId);
       const kind = request.op;
+      if (request.delivery !== (kind === 'steer' ? 'steer' : 'queue')) throw new Error('请升级小程序并确认投递方式');
+      const operationId = operationKey(request.operationId);
+      const { expectedTurnId } = request;
+      if ((kind === 'steer' || (kind==='send' && expectedTurnId!==undefined)) && (typeof expectedTurnId !== 'string' || !expectedTurnId.trim() || expectedTurnId.length > 256)) {
+        throw new Error('插话缺少有效轮次，请刷新');
+      }
       if (kind === 'create' && !newChats) throw new Error('当前桥接不支持新建会话');
-      const result = await operationStore.run(operationId, { kind, threadId, text }, onCreated => serialize(threadId, async () => {
+      const result = await operationStore.run(operationId, { kind, threadId, text, expectedTurnId }, onCreated => serialize(threadId, async () => {
         if (!isConnected()) throw new Error('会话或连接已变更，请刷新后重试');
-        if (kind === 'send') return enqueue(threadId, text, operationId, isConnected);
-        const created = await newChats.create({ threadId, text, operationId, isConnected, onCreated });
+        if (kind === 'send') return enqueue(threadId, text, operationId, isConnected, request.requireIdle === true, expectedTurnId,undefined,summary);
+        if (kind === 'steer') return steer(threadId, text, operationId, expectedTurnId, isConnected,undefined,summary);
+        const created = await newChats.create({ threadId, text, operationId, isConnected, onCreated, onePage:onePage && summary });
         const id = created?.thread?.id;
         if (typeof id !== 'string' || !id.trim() || id === threadId) throw uncertain();
         return created;
@@ -265,10 +430,10 @@ export async function createBridgeServer(codex, {
         if(primary && request.remember===true && deviceDir) {
           try {issued=registerPhone();} catch { /* current session still works */ }
         }
-        approved.set(socket, { version: 0, ids: new Set(), device:issued || (accepted?key:undefined) });
+        approved.set(socket, { version: 0, ids: new Set(), menus:new Map(), device:issued || (accepted?key:undefined) });
         push(socket, { id: request.id, result: {
-          device:issued,
-          shared, delivery, createAvailable: Boolean(newChats), desktopSpeech: Boolean(transcribe), speechIssue,
+          device:issued,...(outbox?{macOutbox:true}:{}),
+          questionMenu:delivery==='queue', summaryToggle:onePage && delivery==='queue', shared, delivery, onePage: onePage && delivery==='queue', steerAvailable: delivery === 'queue', createAvailable: Boolean(newChats), desktopSpeech: Boolean(transcribe), speechIssue,
         } });
         return;
       }
@@ -288,12 +453,14 @@ export async function createBridgeServer(codex, {
   };
   async function close() {
     clearInterval(heartbeat);
+    await outbox?.close();
     for (const socket of sockets.clients) socket.terminate();
     if (server.listening) await new Promise(resolve => server.close(resolve));
   }
   if(manageClose)codex.onClose = close;
   try { await new Promise((resolve,reject)=>server.once('error',reject).listen(port,host,resolve)); }
   catch(error){ clearInterval(heartbeat); throw error; }
+  outbox?.start();
   return {
     url: `wss://${host}:${server.address().port}/codex`,
     certificate: certificates.cert, fingerprint, token, close,

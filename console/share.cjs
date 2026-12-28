@@ -1,7 +1,7 @@
 // Only serves the signed, bundled mobile package. No access to the pairing data.
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),crypto=require('node:crypto');
 const QR=require('node:module').createRequire(path.join(process.cwd(),'bridge.mjs'))('qrcode');
-const host=process.argv[2],name='Codex-iO-Mac-0.2.12.rpk';
+const host=process.argv[2],name='Codex-iO-Mac-0.2.31.rpk';
 if(!require('node:net').isIPv4(host)||!/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(host)||
     !Object.values(require('node:os').networkInterfaces()).flat().some(n=>!n.internal&&n.address===host))process.exit(4);
 const payload=fs.readFileSync(path.join(__dirname,name));

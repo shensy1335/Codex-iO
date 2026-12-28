@@ -1,3 +1,4 @@
+import { codexInput } from './one-page.mjs';
 import { realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, normalize, parse, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -96,7 +97,7 @@ async function confirmProject(reader, creator, sourceId, source, id, ensureConne
 // same terminal turn and no pending input before the writer can relinquish it.
 function watchCreator(reader, creator, active) {
   let timer, checking = false, generation = 0;
-  const handle = { id: null, started: false, verifying: true, lastTurn: null, ended: null, close, schedule };
+  const handle = { creator, id: null, started: false, verifying: true, lastTurn: null, ended: null, close, schedule };
   active.add(handle);
   function forget() {
     active.delete(handle);
@@ -176,7 +177,7 @@ export function createNewChats({ reader, openCreator }) {
       return true;
     }catch(e){await owner.close();throw e;}
   }
-  async function create({ threadId, text, operationId, isConnected = () => true, onCreated }) {
+  async function create({ threadId, text, operationId, onePage=false, isConnected = () => true, onCreated }) {
     const ensureConnected = () => {
       if (closed || !isConnected()) throw new Error('连接已断开，未创建会话');
     };
@@ -202,7 +203,7 @@ export function createNewChats({ reader, openCreator }) {
       owner.started = true;
       const { turn } = await creator.call('turn/start', {
         threadId: owner.id, clientUserMessageId: operationId,
-        input: [{type:'text', text: text.trim(), text_elements:[]}],
+        input: codexInput(text.trim(),onePage),
         approvalPolicy:'never', sandboxPolicy:{type:'readOnly'},
       });
       if (!turn?.id || turn.status === 'failed') throw unknown(owner.id);
@@ -221,6 +222,15 @@ export function createNewChats({ reader, openCreator }) {
   }
   return {
     describe, create, wakeQueued,
+    // The observer may not own a running turn. Reuse the already-open writer
+    // for this exact thread only, never open/resume a second writer to steer.
+    writerFor(threadId) {
+      if (!closed && threadId) {
+        for (const owner of active) {
+          if (owner.id === threadId && owner.started && !owner.verifying) return owner.creator;
+        }
+      }
+    },
     async close() {
       closed = true;
       await Promise.allSettled([...active].map(owner => owner.close()));

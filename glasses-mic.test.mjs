@@ -51,8 +51,8 @@ function setup() {
     assert.equal(payload.op, 'speech');
     calls.push(payload);
     await options.respond?.(payload);
-    return payload.action === 'finish' ? { text: '  检查任务  ' } : { ok: true };
-  }, message => errors.push(message));
+    return payload.action === 'finish' ? { text: '  检查任务  ' } : { ok: true, continuous:true };
+  }, message => errors.push(message),()=>{});
   return {
     options, listeners, calls, errors, starts, instance, mic: instance(), capture, check: exports.checkGlassesMic,
     actions: () => calls.map(c => c.action),
@@ -205,19 +205,19 @@ test('传输失败取消队列，空录音不请求识别', async () => {
   assert.equal(f.listeners.size, 0);
 });
 
-test('满 20 秒仅发送 640000 字节，finish 等待最后一包回执', async () => {
+test('超过 20 秒仍完整发送，finish 等待最后一包回执', async () => {
   const f = setup();
   let bytes = 0, release;
   f.options.respond = payload => {
     if (payload.action !== 'chunk') return;
     bytes += Buffer.from(payload.pcm, 'base64').length;
-    if (bytes === 640000) return new Promise(resolve => { release = resolve; });
+    if (bytes === 641280) return new Promise(resolve => { release = resolve; });
   };
   await f.mic.start();
-  for (let i = 0; i < 1002; i++) f.emit(Buffer.alloc(640));
+  for (let i = 0; i < 1002; i++) {f.emit(Buffer.alloc(640));if(i%100===0)await drain();}
   const result = f.mic.finish();
   await drain();
-  assert.equal(bytes, 640000);
+  assert.equal(bytes, 641280);
   assert.equal(f.actions().at(-1), 'chunk');
   release();
   assert.equal(await result, '检查任务');
@@ -259,7 +259,7 @@ test('检测只读，刷新来源，优先全天智记，拒绝手机与模拟�
   f.mic.cancel();
   await drain();
   f.options.provenance = 'simulator';
-  await assert.rejects(f.mic.start(), /模拟器/);
+  await assert.rejects(f.instance().start(), /模拟器/);
   assert.equal(f.starts.length, 1);
 });
 
@@ -289,11 +289,11 @@ async function convert(sampleRate, channels, hz, frames, chunk, binaryFrames = t
     data.writeInt16LE(sample, i * 2 * channels); // other channels silent
   }
   const stride = chunk * 2 * channels;
-  for (let i = 0; i < data.length; i += stride) f.emit(data.subarray(i, i + stride), fields);
+  for (let i = 0; i < data.length; i += stride) {f.emit(data.subarray(i, i + stride), fields);if(i%(stride*64)===0)await drain();}
   await f.mic.finish();
   await drain();
   const out = Buffer.concat(f.calls.filter(c => c.action === 'chunk').map(c => Buffer.from(c.pcm, 'base64')));
-  assert.equal(out.length, 2 * Math.min(320000, Math.floor(frames * 16000 / sampleRate)));
+  assert.equal(out.length, 2 * Math.floor(frames * 16000 / sampleRate));
   return out;
 }
 
@@ -323,7 +323,7 @@ test('44.1k 非整比和 8k 上采样跨帧连续，JSON 与二进制结果相�
   }
 });
 
-test('重采样后仍受 20 秒限制', async () => {
+test('连续重采样 21 秒不截断', async () => {
   await convert(48000, 2, 730, 48000 * 21, 960);
 });
 

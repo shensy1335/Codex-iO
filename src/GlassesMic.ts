@@ -4,7 +4,7 @@ type Request = (payload: Record<string, unknown>) => Promise<unknown>;
 const rate = 16000;
 // 240 ms of mono PCM16 = 7680 bytes, or 10240 base64 characters before framing.
 const packetBytes = 7680;
-const maxBytes = rate * 2 * 20;
+const maxPendingPackets=64;
 
 function supported(s: AudioSource) {
   return s.kind === 'glasses' && s.provenance !== 'simulator' &&
@@ -74,8 +74,8 @@ class Mono16 {
     }
   }
 
-  push(bytes: Uint8Array | number[], remaining: number, emit: (sample: number) => void) {
-    for (let i = 0; i < bytes.length && remaining > 0;) {
+  push(bytes: Uint8Array | number[], emit: (sample: number) => void) {
+    for (let i = 0; i < bytes.length;) {
       let sample = 0;
       for (let ch = 0; ch < this.channels; ch++, i += 2) {
         sample += ((bytes[i] | (bytes[i + 1] << 8)) << 16) >> 16;
@@ -83,19 +83,17 @@ class Mono16 {
       sample /= this.channels;
       if (this.hz === rate) {
         emit(Math.round(sample));
-        remaining--;
         continue;
       }
       this.cursor = (this.cursor - 1) & 63;
       this.history[this.cursor] = sample;
       this.phase += rate;
-      while (this.phase >= this.hz && remaining > 0) {
+      while (this.phase >= this.hz) {
         this.phase -= this.hz;
         const taps = this.kernels[Math.round(this.phase * 64 / rate)];
         let out = 0;
         for (let j = 0; j < 64; j++) out += taps[j] * this.history[(this.cursor + j) & 63];
         emit(Math.max(-32768, Math.min(32767, Math.round(out))));
-        remaining--;
       }
     }
   }
@@ -133,10 +131,8 @@ class VoiceActivity {
       this.floor = Math.min(350, this.floor * 0.94 + rms * 0.06);
     }
   }
-  shouldStop(age: number) {
-    return this.heard ? this.silentBlocks >= 60 || Date.now() - this.lastSound >= 1200
-      : this.blocks >= 250 || age >= 5000;
-  }
+  get quietMs(){return this.heard?Math.max(0,Date.now()-this.lastSound):0;}
+  get voiced(){return this.heard && this.silentBlocks<14;}
 }
 
 // audioCapture is application-wide, and speech RPCs share one stream per socket.
@@ -145,19 +141,21 @@ let owner: Capture | undefined;
 
 export class GlassesMic {
   private capture?: Capture;
-  constructor(private readonly request: Request, private readonly onFailure: (msg: string) => void) {}
+  private cancelled=false;
+  constructor(private readonly request: Request, private readonly onFailure: (msg: string) => void, private readonly preview:(text:string)=>void) {}
 
   async start(): Promise<void> {
     if (owner?.closing) await owner.closing;
+    if(this.cancelled)throw Error('语音已取消');
     if (owner) throw new Error('眼镜麦克风正在使用');
-    const capture = new Capture(this.request, this.onFailure);
+    const capture = new Capture(this.request, this.onFailure,this.preview);
     this.capture = owner = capture;
     try { await capture.open(); }
     catch (error) { capture.close(); throw error; }
   }
 
   get heard() { return this.capture?.activity.heard === true; }
-  shouldStop(age: number) { return this.capture?.activity.shouldStop(age) === true; }
+  get quietMs(){return this.capture?.activity.quietMs??0;}
 
   async finish(): Promise<string> {
     if (!this.capture) throw new Error('尚未开始录音');
@@ -165,6 +163,7 @@ export class GlassesMic {
   }
 
   cancel(): void {
+    this.cancelled=true;
     this.capture?.close();
   }
 }
@@ -181,12 +180,13 @@ class Capture {
   private epoch?: number;
   private sequence = 0;
   private size = 0;
+  private queued=0;
   private packet = Buffer.alloc(packetBytes);
   private used = 0;
   private wire: Promise<unknown> = Promise.resolve();
   closing?: Promise<void>;
 
-  constructor(private readonly request: Request, private readonly onFailure: (msg: string) => void) {}
+  constructor(private readonly request: Request, private readonly onFailure: (msg: string) => void, private readonly preview:(text:string)=>void) {}
 
   private check() {
     if (this.closing) throw new Error(this.error);
@@ -209,8 +209,9 @@ class Capture {
     const converter = source.sampleRate === rate && source.channels === 1
       ? undefined : new Mono16(source.sampleRate, source.channels);
     this.remote = true;
-    this.wire = this.request({ op: 'speech', action: 'start', sampleRate: rate });
-    await this.wire;
+    this.wire = this.request({ op: 'speech', action: 'start', sampleRate: rate, continuous:true });
+    const ack=await this.wire as {continuous?:boolean}|undefined;
+    if(ack?.continuous!==true)throw Error('请更新 Mac 桥接以支持长录音');
     this.check();
 
     const frame = (f: AudioFrame | AudioBinaryFrame) => {
@@ -224,7 +225,7 @@ class Capture {
       }
       this.epoch = f.epoch;
       if (!converter) this.append(f.bytes);
-      else converter.push(f.bytes, (maxBytes - this.size) / 2, sample => {
+      else converter.push(f.bytes, sample => {
         this.activity.push(sample);
         this.packet[this.used++] = sample & 255;
         this.packet[this.used++] = (sample >> 8) & 255;
@@ -260,7 +261,7 @@ class Capture {
   }
 
   private append(bytes: Uint8Array | number[]) {
-    const count = Math.min(bytes.length, maxBytes - this.size);
+    const count = bytes.length;
     this.size += count;
     for (let i = 0; i < count; i += 2) {
       this.activity.push(((bytes[i] | (bytes[i+1] << 8)) << 16) >> 16);
@@ -272,14 +273,27 @@ class Capture {
 
   private flush() {
     if (!this.used) return;
+    if(this.closing){this.used=0;return;}
+    if(this.queued>=maxPendingPackets){
+      this.used=0;
+      this.fail('语音传输积压，已停止且未发送');
+      return;
+    }
+    ++this.queued;
     const sequence = this.sequence++;
+    const voiced=this.activity.voiced;
     const pcm = this.packet.toString('base64', 0, this.used);
     this.used = 0;
     // Queue writes without holding an SDK frame buffer or awaiting stopStream
-    // from its own callback. Memory is bounded by maxBytes.
+    // from its own callback. Bound outstanding packets, not recording time.
     this.wire = this.wire.then(() => {
-      if (this.ready && !this.closing) return this.request({ op: 'speech', action: 'chunk', sequence, pcm });
-    }).catch(() => this.fail('传输语音失败，请检查电脑连接'));
+      if (this.ready && !this.closing) return this.request({op:'speech',action:'chunk',sequence,pcm,preview:!this.finishing,voiced}).then(result=>{
+        const line=(result as {partial?:unknown})?.partial;
+        if(!this.closing && !this.finishing && typeof line==='string' && line.trim())
+          this.preview(Array.from(line.replace(/[\s\p{C}]+/gu,' ').trim()).slice(-120).join(''));
+      });
+    }).catch(error=>this.fail(error instanceof Error && error.message.includes('1500')?
+        '语音稿超过 1500 字，未发送':'传输语音失败，请检查电脑连接')).finally(()=>{this.queued--;});
   }
 
   private stop() {

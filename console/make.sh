@@ -9,13 +9,13 @@ if [[ ! -f ../build/App.icns || icon.swift -nt ../build/App.icns ]];then
  swift icon.swift ../build/App.iconset
  iconutil -c icns ../build/App.iconset -o ../build/App.icns
 fi
-hash=$(shasum -a 256 "$art/Codex-iO-Mac-0.2.12.rpk" | cut -d' ' -f1)
+hash=$(shasum -a 256 "$art/Codex-iO-Mac-0.2.31.rpk" | cut -d' ' -f1)
 sed "s/__RPK_SHA256__/$hash/" share.cjs > "$out/Contents/Resources/share.cjs"
 # Do not bundle stale install packages left by earlier console builds.
 for stale in "$out"/Contents/Resources/Codex-iO-Mac-*.rpk(N); do
-  [[ "${stale:t}" == Codex-iO-Mac-0.2.12.rpk ]] || rm -f -- "$stale"
+  [[ "${stale:t}" == Codex-iO-Mac-0.2.31.rpk ]] || rm -f -- "$stale"
 done
-cp ../build/App.icns "$art/Codex-iO-Mac-0.2.12.rpk" "$out/Contents/Resources/"
+cp ../build/App.icns "$art/Codex-iO-Mac-0.2.31.rpk" "$out/Contents/Resources/"
 if [[ ! -f "$art/HeadGuide.mp4" || ../film/main.swift -nt "$art/HeadGuide.mp4" || ../film/Figure.swift -nt "$art/HeadGuide.mp4" ]]; then
  swiftc -O ../film/Figure.swift ../film/main.swift -o ../build/film
  tmp="$(mktemp -d ../build/render.XXXXXXXX)"

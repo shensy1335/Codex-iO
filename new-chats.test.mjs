@@ -20,6 +20,7 @@ async function fixture(t) {
     if (method==='thread/read') return { thread: params.threadId==='source' ? source : state.observed ?? created };
     if (method==='project/read') return {project};
     if (method==='thread/turns/list') return {data:[state.latest]};
+    if (method==='thread/queue/list') return {data:state.queue};
     throw new Error('reader must not write');
   }};
   const creator = {
@@ -27,6 +28,7 @@ async function fixture(t) {
       calls.push(['creator', method, params]);
       if (state.fail===method) throw new Error('lost acknowledgement');
       if (method==='thread/start') return {thread:created};
+      if (method==='thread/resume') return {thread:source};
       if (method==='turn/start') return {turn:{id:'first',status:'inProgress'}};
       if (method==='thread/read') return {thread:{...(state.writerView ?? created),status:{type:state.idle?'idle':'active'}}};
       if (method==='thread/metadata/update') {
@@ -191,4 +193,27 @@ test('新建 · 首轮已结束但有待执行消息不退出，第二轮结束�
   assert.equal(calls.at(-1)[1],'thread/unsubscribe');
   await chats.close();
   assert.equal(state.closed,1);
+});
+
+test('新建 · 插话只复用已核实且尚在工作的新会话进程',async t=>{
+  const {chats,creator,state}=await fixture(t);
+  assert.equal(chats.writerFor('new'),undefined);
+  await chats.create({...args,onCreated:async id=>{assert.equal(chats.writerFor(id),undefined);}});
+  assert.equal(chats.writerFor('source'),undefined);
+  assert.equal(chats.writerFor('new'),creator);
+  creator.onClose();
+  assert.equal(chats.writerFor('new'),undefined);
+  assert.equal(state.opened,1);
+});
+
+test('唤醒 · 插话可复用取得原任务的进程，关闭后不复用',async t=>{
+  const {chats,creator,state,source}=await fixture(t);
+  source.status={type:'notLoaded'};
+  state.queue=[{id:'submission',clientUserMessageId:args.operationId}];
+  assert.equal(await chats.wakeQueued(source.id,'submission',args.operationId),true);
+  assert.equal(chats.writerFor(source.id),creator);
+  assert.equal(chats.writerFor('other'),undefined);
+  await chats.close();
+  assert.equal(chats.writerFor(source.id),undefined);
+  assert.equal(state.opened,1);
 });

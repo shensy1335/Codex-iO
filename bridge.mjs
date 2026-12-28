@@ -1,6 +1,8 @@
 import { createSenseVoice } from './sensevoice.mjs';
 import { makeListener,loadHost,isPrivate } from './network.mjs';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, homedir } from 'node:os';
+import { join } from 'node:path';
+import { connectSharedCodex } from './shared-codex.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -8,6 +10,7 @@ import { once } from 'node:events';
 import WebSocket from 'ws';
 import { fileURLToPath } from 'node:url';
 import { createNewChats } from './new-chats.mjs';
+import { createInputRequests, unsupportedRequest } from './request-input.mjs';
 import { createOperationStore } from './operation-store.mjs';
 import { createSpeechHandler } from './wetype-speech.mjs';
 
@@ -45,6 +48,10 @@ class CodexConnection {
 
   constructor(executable, args, quiet = false) {
     this.child = spawn(executable, args, { stdio: ['pipe', 'pipe', quiet ? 'ignore' : 'inherit'], windowsHide: true });
+    // Leave requests from a shared desktop/proxy session to its own client.
+    if (args.length === 3 && args[0] === 'app-server' && args[1] === '--listen' && args[2] === 'stdio://') {
+      this.inputs = createInputRequests((reply, done) => this.send(reply, done));
+    }
     this.child.on('error', error => this.fail(error));
     this.child.stdin.on('error', error => this.fail(error));
     this.child.once('close', () => this.fail(new Error('Codex App Server 已断开')));
@@ -55,6 +62,7 @@ class CodexConnection {
   fail(error) {
     if (this.error) return;
     this.error = error;
+    this.inputs?.close();
     for (const request of this.waiting.values()) request.settle(error);
     this.waiting.clear();
     this.onClose?.();
@@ -63,18 +71,28 @@ class CodexConnection {
   receive(line) {
     let message;
     try { message = JSON.parse(line); } catch { return; }
+    if (this.error || this.closed || !message || typeof message !== 'object') return;
     if ('id' in message && 'method' in message) {
-      // This client has no approval dialog. Reject the server request instead of granting anything.
-      this.send({ id: message.id, error: { code: -32601, message: '该请求需在 Codex 客户端处理' } });
+      // Approval, secret input and every other unsupported request stay rejected.
+      if (!this.inputs?.accept(message)) this.send(unsupportedRequest(message.id));
     } else if ('id' in message) {
       this.waiting.get(message.id)?.settle(message.error ? new Error(message.error.message) : null, message.result);
     } else if (message.method) {
+      this.inputs?.notify(message);
       this.onEvent?.(message);
     }
   }
 
-  send(message) {
-    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  inputPrompt(threadId, turnId) {
+    return this.inputs?.inputPrompt(threadId, turnId);
+  }
+
+  async answerInput(threadId, turnId, id, choices) {
+    return this.inputs?.answerInput(threadId, turnId, id, choices) ?? false;
+  }
+
+  send(message, done) {
+    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n', done);
   }
 
   call(method, params = {}) {
@@ -94,11 +112,13 @@ class CodexConnection {
   }
 
   async initialize() {
-    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.12' }, capabilities: { experimentalApi: true } });
+    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.31' }, capabilities: { experimentalApi: true } });
     this.send({ method: 'initialized' });
   }
 
   close() {
+    this.closed = true;
+    this.inputs?.close();
     this.child.stdin.end();
     this.child.kill();
   }
@@ -109,13 +129,22 @@ const localArgs = ['app-server', '--listen', 'stdio://'];
 const socketArgs = ['app-server', 'proxy', ...(values.socket ? ['--sock', values.socket] : [])];
 
 async function connect() {
-  const shared = new CodexConnection(executable, socketArgs, !values.socket);
-  try {
-    await shared.initialize();
-    return { codex: shared, shared: true };
-  } catch (error) {
-    shared.close();
-    if (values.socket) throw error;
+  // The default Mac socket speaks WebSocket frames. A raw proxy pipe
+  // cannot receive line-delimited JSON. Never start or replace a daemon.
+  if (!values.socket && process.platform==='darwin') {
+    try {
+      const shared = await connectSharedCodex(process.env.CODEX_HOME || join(homedir(),'.codex'));
+      return { codex:shared, shared:true };
+    } catch { /* no suitable local listener, retain the private reader */ }
+  } else {
+    const shared = new CodexConnection(executable, socketArgs, !values.socket);
+    try {
+      await shared.initialize();
+      return { codex:shared, shared:true };
+    } catch(error) {
+      shared.close();
+      if(values.socket)throw error;
+    }
   }
   const codex = new CodexConnection(executable, localArgs, true);
   try {
@@ -153,7 +182,8 @@ async function main() {
   });
   const voice = voiceSupport();
   const options = {
-    shared, delivery: 'queue', newChats,
+    shared, delivery: 'queue', onePage:true, newChats,
+    outboxDir:join(dir,'outbox'),
     deviceDir:fileURLToPath(new URL('./.bridge/devices/',import.meta.url)),
     operationStore: createOperationStore(fileURLToPath(new URL('./.bridge/operations/', import.meta.url))),
     transcribe: voice.backend ? createSpeechHandler(voice.backend) : undefined,

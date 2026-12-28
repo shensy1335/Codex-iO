@@ -1,18 +1,17 @@
-// Run in a disposable build copy. The checked-in template uses loopback.
-import {isIPv4} from 'node:net'
-import {readFile,writeFile} from 'node:fs/promises'
+// Store only the user's NIC preference outside the application and RPK.
+import {mkdir} from 'node:fs/promises'
 import {fileURLToPath} from 'node:url'
-process.chdir(fileURLToPath(new URL('.',import.meta.url)))
-const ip=process.argv[2] || ''
-const [a,b]=ip.split('.').map(Number)
-if(!isIPv4(ip) || !(a===10 || a===172 && b>=16 && b<=31 || a===192 && b===168))
-  throw new Error('需要 Mac 私网 IPv4 地址')
-const files=['manifest.json','package.json','src/CodexScene.ts','ui.test.mjs','deploy-local.sh','console/Service.swift','console/share.cjs']
-const edits=await Promise.all(files.map(async path=>{
-  const text=await readFile(path,'utf8')
-  if(text.split('127.0.0.1').length!==(path==='console/Service.swift'?3:2))
-    throw new Error('请在未配置的源码副本中运行，检查 '+path)
-  return [path,text.replaceAll('127.0.0.1',ip)]
-}))
-for(const [path,text] of edits) await writeFile(path,text)
-console.log('已同步手机网络白名单、配对地址、桥接和控制台，请重新构建。此副本包含私网地址，请勿提交。')
+import {join} from 'node:path'
+import {candidates,atomicFile} from './network.mjs'
+const dir=fileURLToPath(new URL('./.bridge/',import.meta.url))
+const list=candidates()
+const ip=process.argv[2]
+const choices=ip?list.filter(item=>item.address===ip):list
+if (choices.length!==1) {
+  console.error('请选择唯一、手机可达的 Mac 私网地址，再运行 node configure.mjs <IP>')
+  for(const item of list) console.error(item.name,item.address)
+  process.exit(1)
+}
+await mkdir(dir,{recursive:true,mode:0o700})
+await atomicFile(join(dir,'network.json'),JSON.stringify(choices[0]))
+console.log('跟随网卡',choices[0].name,'。地址变化后重扫 Mac 配对码，无需重新构建。')

@@ -1,3 +1,4 @@
+import { privateEndpoint, grantError } from './PairEndpoint';
 import { MotionCheck, rawLabel, explain, type Step } from './MotionCheck';
 import {
   appContext, Button, crypto, clipboard, Color, Column, Dimension, IMUEvent, KeyEvent, Row, scanner, Scroll, scrollController,
@@ -392,7 +393,7 @@ async function restoreMac(manual=false) {
     const saved=await storage.get<{url:string;certificateSha256:string;device:string}>(pairKey);
     if(version!==connectionVersion)return;
     if(!saved){if(manual)macState.set('尚未保存 Mac · 请先扫码配对');return;}
-    if(saved.url!=='wss://127.0.0.1:7446/codex' || !/^[a-f0-9]{64}$/.test(saved.certificateSha256) ||
+    if(!privateEndpoint(saved.url) || !/^[a-f0-9]{64}$/.test(saved.certificateSha256) ||
        !/^[A-Za-z0-9_-]{43}$/.test(saved.device)) {
       macState.set('记录无效 · 请重新扫码');return;
     }
@@ -400,8 +401,8 @@ async function restoreMac(manual=false) {
     const restored={url:saved.url,certificateSha256:saved.certificateSha256,device:saved.device};
     try {
       await webSocketTrust.authorize({url:restored.url,certificateSha256:restored.certificateSha256});
-    } catch {
-      if(version===connectionVersion)macState.set('授权未完成 · 可点重连或重新扫码');
+    } catch (error) {
+      if(version===connectionVersion)macState.set(grantError(error));
       return;
     }
     if(version!==connectionVersion)return;
@@ -696,7 +697,7 @@ function parsePairingCode(code: string) {
   if (code.trim().startsWith('rapp-dev:')) throw new Error('这是工程码，请扫描 Codex 电脑配对码');
   const parts = code.trim().split('|');
   const [url, certificateSha256, token] = parts;
-  if (parts.length !== 3 || !/^wss:\/\/(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}\/codex$/u.test(url) ||
+  if (parts.length !== 3 || !privateEndpoint(url) ||
       !/^[a-f0-9]{64}$/u.test(certificateSha256) || !/^[A-Za-z0-9_-]{32}$/u.test(token)) {
     throw new Error('配对码不完整，请重扫电脑上的 Codex 配对码');
   }
@@ -721,8 +722,14 @@ async function pairComputer(source: 'scan' | 'paste' | 'manual') {
       if (!code.trim()) throw new Error('剪贴板里没有配对码');
     }
     const { url, certificateSha256, token } = parsePairingCode(code);
+    if (attempt!==connectionVersion) return;
+    macState.set('扫码识别 · '+url.slice(6,-6));
     status.set('请在手机上确认配对');
-    await webSocketTrust.authorize({ url, certificateSha256 });
+    try { await webSocketTrust.authorize({ url, certificateSha256 }); }
+    catch (error) {
+      if(attempt===connectionVersion) {macState.set(grantError(error));status.set(grantError(error));}
+      return;
+    }
     if(attempt!==connectionVersion)return;
     remembered={url,certificateSha256,token};
     openConnection(remembered);
@@ -735,7 +742,9 @@ function openConnection(link:Connection) {
   const {url}=link;
   const version=connectionVersion;
   status.set('正在连接电脑…');
-  const current = new WebSocket(url);
+  let current: WebSocket;
+  try { current = new WebSocket(url); }
+  catch {cancelRetry();macState.set('雷鸟未建立授权连接 · 请重扫或检查宿主版本');return;}
   socket = current;
   current.onopen = () => {
     if (current !== socket) return;
@@ -750,9 +759,9 @@ function openConnection(link:Connection) {
         link.token=undefined;
         macState.set('Mac 已连接 · 正在保存');
         void persist(remembered).then(()=>{
-          if(version===connectionVersion)macState.set('Mac 已连接 · 下次自动连接');
+          if(version===connectionVersion)macState.set('已保存 · '+url.slice(6,-6)+' · 下次自动连接');
         }).catch(()=>{if(version===connectionVersion)macState.set('已连接 · 保存失败，退出后需重扫');});
-      } else macState.set(link.device?'Mac 已连接 · 下次自动连接':'Mac 已连接 · 仅本次有效');
+      } else macState.set('已连接 · '+url.slice(6,-6)+(link.device?' · 自动重连':' · 仅本次有效'));
       speechInfo.set(mode.desktopSpeech ? '眼镜录音 → Mac 本地 SenseVoice · 最长 20 秒' : mode.speechIssue || '雷鸟语音');
       pairing.set('');
       poll = timers.setInterval(updateTask, 5000);
@@ -803,7 +812,7 @@ function openConnection(link:Connection) {
       if(link.device && version===connectionVersion)void persist().catch(()=>undefined);
       cancelRetry();
       macState.set('配对失效 · 请重新扫码');
-    } else if(remembered) {macState.set('Mac 暂时离线 · 自动重连中');retry();}
+    } else if(remembered) {macState.set('重连中 · 如 Mac 已换 IP 请重新扫码');retry();}
   };
   current.onerror = () => status.set('连接失败，请检查电脑程序和网络');
 }
@@ -1273,7 +1282,7 @@ export class MobileScene extends UIScene {
       line(headInfo, this.width, 42, 15, 2, true),
       line(angleText, this.width, angleHeight, 18, 2),
       Row({}, [
-        button('检测传感器',108,checkMotion), Space(8), line('0.2.6 · 不录音',145,44,14,1,true),
+        button('检测传感器',108,checkMotion), Space(8), line('0.2.7 · 不录音',145,44,14,1,true),
       ]),
       line(probeText,this.width,80,15,4,true),
       line(title, this.width, 54, 19, 2),

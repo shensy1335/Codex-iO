@@ -25,7 +25,7 @@ export const friendlyError = (error) => {
 
 export async function createBridgeServer(codex, {
   host = '127.0.0.1', port = 0, shared = false, delivery = 'queue',
-  operationStore = createOperationStore(), newChats, transcribe, speechIssue, identity, deviceDir,
+  operationStore = createOperationStore(), newChats, transcribe, speechIssue, identity, deviceDir, manageClose=true,
 } = {}) {
   if (!['queue', 'direct'].includes(delivery)) throw new Error('不支持的投递方式');
   const certificates = identity ?? await selfsigned.generate([{ name: 'commonName', value: host }], {
@@ -291,8 +291,9 @@ export async function createBridgeServer(codex, {
     for (const socket of sockets.clients) socket.terminate();
     if (server.listening) await new Promise(resolve => server.close(resolve));
   }
-  codex.onClose = close;
-  await new Promise((resolve, reject) => server.once('error', reject).listen(port, host, resolve));
+  if(manageClose)codex.onClose = close;
+  try { await new Promise((resolve,reject)=>server.once('error',reject).listen(port,host,resolve)); }
+  catch(error){ clearInterval(heartbeat); throw error; }
   return {
     url: `wss://${host}:${server.address().port}/codex`,
     certificate: certificates.cert, fingerprint, token, close,

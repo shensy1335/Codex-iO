@@ -6,16 +6,16 @@ func verifyConsole() throws {
     let state = Service.inspect()
     print("installed", state.installed, "online", state.online, "voice", state.voice, "connections", state.connections)
     let share = PackageShare()
-    try share.start()
+    try share.start(host:state.host)
     defer { share.close() }
     func decode(_ data: Data) -> String? {
         guard let frame = CIImage(data:data), let reader = CIDetector(ofType:CIDetectorTypeQRCode, context:nil, options:[CIDetectorAccuracy:CIDetectorAccuracyHigh]) else {return nil}
         return (reader.features(in:frame).first as? CIQRCodeFeature)?.messageString
     }
     let pair = decode(try Data(contentsOf:Service.code))
-    print("pair readable",pair?.isEmpty == false)
-    guard let url = decode(share.read()).flatMap(URL.init(string:)), url.host == Service.endpoint.components(separatedBy:":").first, url.scheme == "http", url.lastPathComponent == Service.package,
-          try Data(contentsOf:url) == Data(contentsOf:Service.resource(Service.package)), pair?.isEmpty == false else {throw CocoaError(.fileReadCorruptFile)}
+    print("pair readable",pair?.hasPrefix("wss://"+state.endpoint+"/codex|") == true)
+    guard let url = decode(share.read()).flatMap(URL.init(string:)), url.host == state.host, url.scheme == "http", url.lastPathComponent == Service.package,
+          try Data(contentsOf:url) == Data(contentsOf:Service.resource(Service.package)), pair?.hasPrefix("wss://"+state.endpoint+"/codex|") == true else {throw CocoaError(.fileReadCorruptFile)}
     print("QR and signed package verified")
 }
 

@@ -12,13 +12,20 @@ enum Service {
     static let active = home.appendingPathComponent("Library/LaunchAgents/"+label+".plist")
     static let paused = root.appendingPathComponent(label+".plist.paused")
     static let code = root.appendingPathComponent(".bridge/phone-pair-7446.png")
-    static let endpoint = "127.0.0.1:7446"
-    static let package = "Codex-iO-Mac-0.2.6.rpk"
-    static let version = "0.2.6"
+    static func validHost(_ ip:String)->Bool {
+        let pieces=ip.split(separator:".",omittingEmptySubsequences:false)
+        let bytes=pieces.compactMap{UInt8($0)}
+        guard pieces.count==4, bytes.count==4, bytes.map({String($0)}).joined(separator:".")==ip else{return false}
+        return bytes[0]==10 || (bytes[0]==172 && (16...31).contains(bytes[1])) || (bytes[0]==192 && bytes[1]==168)
+    }
+    static let package = "Codex-iO-Mac-0.2.7.rpk"
+    static let version = "0.2.7"
     static func resource(_ name:String)->URL { Bundle.main.resourceURL!.appendingPathComponent(name) }
     struct Snapshot: Equatable {
         var installed=false,loaded=false,online=false,autostart=false,voice=false
         var connections=0
+        var host=""
+        var endpoint:String {host.isEmpty ? "等待私网地址" : host+":7446"}
         var problem=""
         var name:String {
             if !problem.isEmpty {return "配置异常"}
@@ -39,7 +46,7 @@ enum Service {
         guard let data=try? Data(contentsOf:url),let config=try? PropertyListSerialization.propertyList(from:data,format:nil) as? [String:Any],
             config["Label"] as? String == label,let args=config["ProgramArguments"] as? [String],
             args.starts(with:["/usr/bin/caffeinate","-i",root.path+"/node",root.path+"/bridge.mjs"]),
-            args.contains("127.0.0.1"),args.contains("7446") else{return false}
+            args.contains("--follow"),args.contains("7446") else{return false}
         return true
     }
     static func inspect()->Snapshot {
@@ -62,11 +69,16 @@ enum Service {
               let pid=Int(row.dropFirst(6)),pid>1 else{return s}
         let (_,sockets)=exec("/usr/sbin/lsof",["-nP","-a","-p",String(pid),"-iTCP:7446","-FpnT"])
         var address=""
+        var peers=[String]()
         for line in sockets.split(separator:"\n"){
             if line.first=="n" {address=String(line.dropFirst())}
-            if line=="TST=LISTEN" && address==endpoint {s.online=true}
-            if line=="TST=ESTABLISHED" && address.hasPrefix(endpoint+"->"){s.connections+=1}
+            if line=="TST=LISTEN" && address.hasSuffix(":7446") {
+                let ip=String(address.dropLast(5))
+                if validHost(ip) {s.host=ip;s.online=true}
+            }
+            if line=="TST=ESTABLISHED" {peers.append(address)}
         }
+        s.connections=peers.filter{$0.hasPrefix(s.endpoint+"->")}.count
         return s
     }
     enum Action {case start,stop,enable,disable}
@@ -92,10 +104,11 @@ enum Service {
 
 final class PackageShare: @unchecked Sendable {
     private let task=Process(), channel=Pipe(), out=Pipe()
-    func start() throws {
+    func start(host:String) throws {
+        guard Service.validHost(host) else {throw CocoaError(.fileReadCorruptFile)}
         task.executableURL=Service.root.appendingPathComponent("node")
         task.currentDirectoryURL=Service.root
-        task.arguments=[Service.resource("share.cjs").path]
+        task.arguments=[Service.resource("share.cjs").path,host]
         task.standardInput=channel;task.standardOutput=out;task.standardError=FileHandle.nullDevice
         try task.run()
     }
@@ -163,6 +176,7 @@ final class PackageShare: @unchecked Sendable {
             DispatchQueue.main.async {
                 self.refreshing=false
                 if self.busy{return}
+                if self.state.host != s.host {self.hide()}
                 self.state=s;self.ready=true
                 if self.page==0 && self.code != nil && (!s.online || stamp != self.displayedStamp) { self.hide() }
             }
@@ -196,7 +210,7 @@ final class PackageShare: @unchecked Sendable {
             code=image;deadline=Date().addingTimeInterval(90);remaining=90
         } else {
             let helper=PackageShare()
-            do {try helper.start()}catch{warning="无法启动小程序下载，请检查运行目录。";return}
+            do {try helper.start(host:state.host)}catch{warning="无法启动小程序下载，请检查运行目录。";return}
             preparing=true;share=helper
             generation+=1;let id=generation
             deadline=Date().addingTimeInterval(8)

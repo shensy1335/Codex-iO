@@ -1,9 +1,7 @@
 import { createSenseVoice } from './sensevoice.mjs';
-import { identityFor } from './mac-identity.mjs';
+import { makeListener,loadHost,isPrivate } from './network.mjs';
 import { networkInterfaces } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
-import { isIPv4 } from 'node:net';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { once } from 'node:events';
@@ -17,6 +15,7 @@ import { createBridgeServer, friendlyError } from './bridge-server.mjs';
 
 process.umask(0o077);
 const { values } = parseArgs({ options: {
+  follow: { type: 'boolean' },
   bind: { type: 'string', default: '127.0.0.1' },
   port: { type: 'string', default: '7443' },
   'codex-bin': { type: 'string' },
@@ -95,7 +94,7 @@ class CodexConnection {
   }
 
   async initialize() {
-    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.6' }, capabilities: { experimentalApi: true } });
+    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.7' }, capabilities: { experimentalApi: true } });
     this.send({ method: 'initialized' });
   }
 
@@ -138,14 +137,11 @@ function voiceSupport() {
 async function main() {
   const host = values.bind;
   const port = Number(values.port);
-  const [first, second] = host.split('.').map(Number);
-  const privateAddress = [10, 127].includes(first) || (first === 192 && second === 168) ||
-    (first === 172 && second >= 16 && second <= 31);
-  if (!isIPv4(host) || !privateAddress || !Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('请指定本机的私有 IPv4 地址和有效端口');
-  }
-  const present=()=>Object.values(networkInterfaces()).flat().some(n=>n?.address===host);
-  if(!values['check-codex']&&!present())throw Error('等待已配置私网地址恢复');
+  if ((!isPrivate(host) && host!=='127.0.0.1') || !Number.isInteger(port) || port<1 || port>65535)
+    throw Error('请指定本机的私有 IPv4 地址和有效端口');
+  const dir=fileURLToPath(new URL('./.bridge/',import.meta.url));
+  const select=async()=>values.follow?loadHost(dir):
+    Object.values(networkInterfaces()).flat().some(n=>n?.address===host)?host:null;
   const { codex, shared } = await connect();
   const newChats = createNewChats({
     reader: codex,
@@ -170,47 +166,32 @@ async function main() {
       try { await checkDesktop(probe); } finally { await probe.close(); }
       return;
     }
-    const identity = await identityFor(fileURLToPath(new URL('./.bridge',import.meta.url)),host);
-    const bridge = await createBridgeServer(codex, { host, port, identity, ...options });
-    const onClose = codex.onClose;
-    let stopping=false;
+    const listener=makeListener({dir,port,qr:values.qr,codex,options,select});
+    let stopping=false,monitor;
     const stop=async(code=0)=>{
       if(stopping)return;
       stopping=true;
+      clearInterval(monitor);
       setTimeout(()=>process.exit(code),4000).unref();
-      cleanup(); await onClose?.();codex.close();process.exit(code);
+      await listener.close().catch(()=>{});
+      cleanup();codex.close();process.exit(code);
     };
     codex.onClose = () => void stop(1);
     if(codex.error)throw codex.error;
     process.once('SIGTERM',()=>void stop());
     process.once('SIGINT',()=>void stop());
-    // macOS retains the bound listener while a link is down. Avoid interrupting local tasks.
-    let offline=false;
-    setInterval(()=>{const down=!present();if(down!==offline){offline=down;console.log(down?'等待私网地址恢复':'私网地址已恢复')}},10000).unref();
-    if (voice.issue) console.log(voice.issue);
-    const pairing = [bridge.url, bridge.fingerprint, bridge.token].join('|');
-    try {
-      const manifestPath = new URL('./manifest.json', import.meta.url);
-      const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-      if (manifest.networkHosts?.length !== 1 || manifest.networkHosts[0] !== host) {
-        manifest.networkHosts = [host];
-        throw Error('安装包白名单与 Mac 私网地址不一致');
-      }
-      if (values.qr) {
-        const { default: QRCode } = await import('qrcode');
-        const folder = new URL('./.bridge/', import.meta.url);
-        await mkdir(folder, { recursive: true });
-        const image = await QRCode.toBuffer(pairing, { width: 550, margin: 4, errorCorrectionLevel: 'M' });
-        const tmp=new URL('pair.tmp',folder);
-        await writeFile(tmp,image,{mode:0o600});
-        await rename(tmp,new URL(`phone-pair-${port}.png`,folder));
-        console.log(`手机在 Codex iO 内扫码配对。请勿转发 .bridge/phone-pair-${port}.png`);
-      }
-    } catch (error) {
-      await bridge.close();
-      throw error;
-    }
-    console.log(`Codex iO ${bridge.url} (${shared ? '共享服务' : '本地独立服务'})`);
+    let refreshing=false;
+    const refresh=async()=>{
+      if(stopping||refreshing)return;
+      refreshing=true;
+      try {await listener.refresh();}
+      catch {console.error('监听失败，请检查私网地址、证书权限和端口占用，稍后重试');}
+      finally {refreshing=false;}
+    };
+    monitor=setInterval(refresh,3000);
+    await refresh();
+    if(!listener.url)console.log('等待所选私网恢复');
+    if(voice.issue)console.log(voice.issue);
   } catch (error) {
     cleanup();
     if (!values['check-codex']) codex.close();

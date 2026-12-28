@@ -146,7 +146,7 @@ struct Console:View {
                                 .help("当前桥接端口的 TCP 连接数，含正在配对的连接")
                         }
                         Divider()
-                        DetailRow(icon:"network",label:"私网地址"){Text(Service.endpoint).monospacedDigit().textSelection(.enabled)}
+                        DetailRow(icon:"network",label:"私网地址"){Text(s.endpoint).monospacedDigit().textSelection(.enabled)}
                         Divider()
                         DetailRow(icon:"waveform",label:"本地转写"){Text(s.voice ? "SenseVoice":"组件未就绪")}
                         Divider()
@@ -184,19 +184,19 @@ struct Console:View {
                     Spacer(minLength:4)
                     Text(pair ? "连接这台 Mac":"Codex iO Mac  "+Service.version).font(.system(size:18,weight:.semibold))
                     Text(model.warning.isEmpty ? (model.code == nil ?
-                        (pair ? (s.online ? "打开小程序，点「扫码配对」":"启动桥接后即可配对手机") : "用手机相机扫码，在雷鸟 AI 中导入") :
+                        (pair ? (s.online ? "换 IP 后用小程序重新扫码":"启动桥接后即可配对手机") : "用手机相机扫码，在雷鸟 AI 中导入") :
                         (pair ? "小程序内扫码 · \(model.remaining) 秒后隐藏":"手机相机扫码 · \(model.remaining/60) 分 \(model.remaining%60) 秒后关闭")) : model.warning)
                         .font(.system(size:13)).monospacedDigit().multilineTextAlignment(.center).foregroundStyle(Color.subdued).frame(height:35)
                     Button{model.toggleCode()}label:{
                         Text(buttonText).frame(maxWidth:.infinity)
-                    }.buttonStyle(ControlButton(primary:true)).disabled(pair && !s.online).padding(.top,6)
+                    }.buttonStyle(ControlButton(primary:true)).disabled(!s.online).padding(.top,6)
                 }.padding(20).frame(width:332,height:410).background(.white,in:RoundedRectangle(cornerRadius:19))
             }.frame(height:410)
             HStack(spacing:7){
                 Image(systemName:"lock.shield")
                 Text(s.problem.isEmpty ? (model.code != nil && pair ? "配对码允许访问 Mac 上的任务，请勿分享。" : "仅限私网连接 · 关闭窗口后桥接继续运行") : s.problem)
                 Spacer()
-                Text("Mac 控制台  1.0").monospacedDigit()
+                Text("Mac 控制台  1.1").monospacedDigit()
             }.font(.system(size:12)).foregroundStyle(Color.subdued).padding(.horizontal,3)
         }.padding(.horizontal,26).padding(.top,37).padding(.bottom,20)
         .frame(width:814,height:580).foregroundStyle(Color.ink).background(Color.canvas.ignoresSafeArea())

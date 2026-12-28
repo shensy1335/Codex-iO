@@ -11,7 +11,7 @@ import { createSpeechHandler } from './wetype-speech.mjs';
 // Exercise the SDK-compiled entry, never a separate implementation of the scenes.
 // The host has no real device or microphone. Only integration cases use loopback WSS.
 const source = await readFile(new URL(process.env.MAC_RELEASE ? './build/mac/build/intermediate/main.js' : './build/intermediate/main.js', import.meta.url), 'utf8');
-const endpoint = 'wss://192.0.2.11:7444/codex';
+const endpoint = 'wss://10.1.2.99:7446/codex';
 const pairing = endpoint + '|' + '1'.repeat(64) + '|' + 'a'.repeat(32);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const value = binding => binding?.get?.() ?? binding;
@@ -140,11 +140,15 @@ async function host(saved = new Map(), bridge, initial = {}) {
     }),
     scrollController: () => ({ scrollTo() {}, scrollToEnd() {} }),
     scanner: { scan: async () => config.scan }, clipboard: { read: async () => config.paste },
-    webSocketTrust: { authorize: async ({ url }) => authorizations.push(url) },
+    webSocketTrust: { authorize: async ({ url, certificateSha256 }) => {
+      if(bridge)assert.equal(certificateSha256,bridge.fingerprint);
+      if(config.onGrant)await config.onGrant(url,certificateSha256);
+      authorizations.push(url);
+    } },
     WebSocket: bridge ? class extends WebSocket {
       constructor(url) {
-        assert.equal(url, bridge.url);
-        super(url, { ca: bridge.certificate, handshakeTimeout: 3000 });
+        assert.equal(url, endpoint);
+        super(bridge.url, { ca: bridge.certificate, handshakeTimeout: 3000 });
       }
     } : MockSocket,
   };
@@ -564,7 +568,7 @@ test('全链路模拟 · 编译后双端界面经真实 WSS 切到乙，确认�
     for (let i = 0; i < 150 && !app.hud().includes(text); i++) await delay(10);
     assert.ok(app.hud().includes(text), app.hud());
   }
-  app.config.scan = { text: [server.url, server.fingerprint, server.token].join('|') };
+  app.config.scan = { text: [endpoint, server.fingerprint, server.token].join('|') };
   await app.press('扫码配对');
   await visible('原始内容-a');
   await app.right();
@@ -823,7 +827,7 @@ test('全链路模拟 · 真实 WSS 投递原会话队列，桌面取走后依�
     }
     assert.fail('未等到 ' + pattern + '，当前显示 ' + app.hud());
   }
-  app.config.scan = { text: [server.url, server.fingerprint, server.token].join('|') };
+  app.config.scan = { text: [endpoint, server.fingerprint, server.token].join('|') };
   await app.press('扫码配对');
   await settled(/上一轮回复/);
   await app.click();
@@ -1652,7 +1656,7 @@ test('Mac 点头关闭后重启保持，点头不执行，自动发送和按下�
 test('Mac 扫一次配对后冷启动自动连接，只保存专用凭据，断开保留，忘记删除',async()=>{
   const saved=new Map(), device='z'.repeat(43);
   const first=await host(saved);
-  const url='wss://127.0.0.1:7446/codex';
+  const url='wss://192.168.1.100:7446/codex';
   first.config.scan={text:[url,'a'.repeat(64),'x'.repeat(32)].join('|')};
   first.config.intercept=(r,reply)=>{
     if(r.op==='pair'){assert.equal(r.remember,true);reply({result:{delivery:'queue',device}});return true;}
@@ -1679,10 +1683,47 @@ test('Mac 扫一次配对后冷启动自动连接，只保存专用凭据，断�
   assert.deepEqual(third.authorizations,[]);
 });
 test('Mac 非本机地址、无效配对、坏记录绝不自动连接或持久化原始扫码凭据',async()=>{
-  const saved=new Map([['macDevice.v1',{url:endpoint,certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}]]);
+  const saved=new Map([['macDevice.v1',{url:'wss://203.0.113.7:7446/codex',certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}]]);
   const app=await host(saved);
   assert.deepEqual(app.connections,[]);
   await app.press('忘记配对');
   await app.connect();
   assert.equal(saved.has('macDevice.v1'),false);
+});
+
+test('Mac 同包换 IP · 新地址重新授权，成功后只保存新设备，不带旧凭据',async()=>{
+  const saved=new Map();
+  const app=await host(saved);
+  for(const [hostName,c] of [['192.168.2.45','a'],['10.5.0.6','b'],['172.31.0.7','c']]){
+    const url='wss://'+hostName+':7446/codex',fp=c.repeat(64);
+    app.config.scan={text:[url,fp,c.repeat(32)].join('|')};
+    app.config.onGrant=(u,f)=>{assert.equal(u,url);assert.equal(f,fp);};
+    app.config.intercept=(r,reply)=>{
+      if(r.op==='pair'){assert.equal(r.device,undefined);assert.equal(r.token,c.repeat(32));reply({result:{device:c.repeat(43)}});return true;}
+    };
+    await app.connect();
+    assert.match(app.mobile(),new RegExp(hostName));
+    assert.equal(saved.get('macDevice.v1').url,url);
+    assert.equal(saved.get('macDevice.v1').certificateSha256,fp);
+    assert.equal(saved.get('macDevice.v1').device,c.repeat(43));
+    await app.press('断开');
+  }
+  const restored=await host(saved);
+  assert.deepEqual(restored.connections,['wss://172.31.0.7:7446/codex']);
+  assert.deepEqual(writes(app),[]);
+});
+test('Mac 扫码 · 拒绝公网、环回、非规范 IP、错误端口及路径，授权失败不发凭据',async()=>{
+ const app=await host();
+ for(const target of ['127.0.0.1','0.0.0.0','172.15.1.1','172.32.1.1','192.169.1.1','1.1.1.1','10.005.0.1','10.0.256.1','10.0.0.1@evil.com','10.2.3.4:7446/codex?url=','[::1]']){
+   app.config.scan={text:pairing.replace('10.1.2.99',target)};await app.press('扫码配对');
+ }
+ for(const s of [pairing.replace('7446','443'),pairing.replace('wss:','ws:'),pairing.replace('codex','other')]){
+   app.config.scan={text:s};await app.press('扫码配对');
+ }
+ assert.deepEqual(app.authorizations,[]);
+ app.config.scan={text:pairing};
+ app.config.onGrant=()=>{throw {code:'TLS_ERROR'};};
+ await app.press('扫码配对');
+ assert.match(app.mobile(),/证书校验失败/);
+ assert.deepEqual(app.connections,[]);assert.deepEqual(app.requests,[]);
 });

@@ -81,7 +81,7 @@ async function host(saved = new Map(), bridge, initial = {}) {
     }
   }
   const rapp = {
-    Buffer, crypto: webcrypto,
+    Buffer, crypto: initial.crypto ?? webcrypto, tls:initial.tls,
     audioCapture: {
       capabilities: async () => ({ available: true, sources: [
         { kind: 'phone', sourceId: 'p', channelId: 'voice', sampleRate: 16000, channels: 1, format: 'pcm16' },
@@ -126,6 +126,7 @@ async function host(saved = new Map(), bridge, initial = {}) {
     appContext: {
       isSceneVisible: () => !config.hidden, onSceneVisibilityChanged: fn => {config.visibility=fn;return ()=>{};},
       runScene(Scene, { on }) {
+        if(on==='phone' && initial.glassesOnly)return;
         target = on === 'glasses' ? glasses : phone;
         const instance = new Scene();
         if (on === 'glasses') scene = instance;
@@ -1404,7 +1405,7 @@ test('Mac 不开启模拟 IMU，传感器离开前台释放，旧回调不可唤
   for(let i=0;i<5;i++){app.config.clock+=250;stale({acceleration:pose(i===0?0:20)});}
   assert.equal(app.hud(),'');
   app.config.hidden=false;app.config.visibility({target:'glasses',visible:true});await flush();
-  app.hold(0,3);app.hold(23,3);await flush();
+  app.hold(0,5);app.hold(23,3);await flush();
   assert.match(app.hud(),/任务甲/);
 });
 
@@ -1580,7 +1581,7 @@ test('Mac 校准第三步按下只归零，超长采样间隔不伪造转角，�
   app.feed(0,1,80,1600);
   assert.match(app.hud(),/数据间断/);
   assert.doesNotMatch(app.hud(),/已校准/);
-  await app.press('重新归零');
+  await app.press('转脸归零');
   app.feed(0,12);
   await app.press('跳过本步');
   assert.match(app.hud(),/4\/7 右转脸/);
@@ -1612,6 +1613,7 @@ test('Mac 旧版已保存的头控校准可直接试头控，不重写原校准�
   const prior={flat:[0,0,1],up:[Math.sin(Math.PI/9),0,Math.cos(Math.PI/9)],left:0,frame:'motion'};
   const saved=new Map([['headProfile.v1',prior]]);
   const app=await simulatedVoice('模拟',saved);
+  for(let i=0;i<5;i++){app.config.clock+=250;app.config.motion({acceleration:pose(0)});}
   await app.press('试头控');
   app.config.motion({acceleration:pose(15)});
   assert.match(app.mobile(),/抬头 15.0°/);
@@ -1626,6 +1628,7 @@ test('Mac 旧版第三步已通过，原始双路校准可直接试左右角度�
   const prior={flat:[0,0,1],up:[Math.sin(Math.PI/9),0,Math.cos(Math.PI/9)],left:-1,frame:'imu:5'};
   const saved=new Map([['headProfile.v1',prior]]);
   const app=await host(saved,undefined,{raw:true,clock:100000});
+  posture(app,0,0,26);
   await app.press('试头控');
   for(let i=0;i<26;i++) {
     app.config.clock+=40;
@@ -1730,6 +1733,7 @@ test('Mac 扫一次配对后冷启动自动连接，只保存专用凭据，断�
   assert.deepEqual(writes(second),[]);
   await second.press('断开');await second.press('重连');await second.reopen();
   assert.equal(second.connections.length,2);
+  assert.deepEqual(second.authorizations,[url]);
   await second.press('忘记配对');
   assert.equal(second.requests.at(-1).op,'forgetDevice');
   assert.equal(saved.has('macDevice.v1'),false);
@@ -1885,7 +1889,7 @@ test('Mac 连续校准 · 一次进入七步，左右转脸、左右歪头和点
  assert.match(app.hud(),/任务甲/);
  const next=await host(saved,undefined,{raw:true,clock:200000});
  await next.connect();
- posture(next,4,-5,1);
+ posture(next,4,-5,26);
  assert.match(next.mobile(),/抬头 12.4° · 左转 24.1° · 右转 16.5°/);
  assert.match(next.mobile(),/左歪 7.5° · 右歪 6° · 点头 6°/);
  posture(next,4,-5,10);posture(next,-2.4,-5,7);await flush();
@@ -2038,7 +2042,7 @@ test('Mac 转脸校准 · 向同侧重复转动不能通过，重做右侧不丢
   app.feed(0,12);app.feed(0,10,sign*70);
   assert.match(app.hud(),/方向相反/);app.feed(0,12);app.feed(0,10,-sign*70);
   assert.match(app.hud(),/4\/7 右转脸/);
-  await app.press('重新归零');app.feed(0,12);swing(-sign,55);
+  await app.press('转脸归零');app.feed(0,12);swing(-sign,55);
   await skipFineSteps(app);
   assert.match(app.mobile(),/左转 24° · 右转 16.5°/);
   assert.deepEqual(writes(app),[]);assert.equal(app.config.audioSources,undefined);
@@ -2064,4 +2068,80 @@ test('Mac 七步校准 · 转脸重测中取消完整回滚，单独校准左歪
  assert.equal(result.leftTurn,original.leftTurn);assert.equal(result.rightTurn,original.rightTurn);
  app.hold(0,35);await app.right();lean(app,0,8);lean(app,6.5,20);await flush();
  assert.match(app.hud(),/任务甲/);assert.deepEqual(writes(app),[]);
+});
+
+test('Mac 只打开眼镜也能恢复配对，隐藏和重新进入不重复连接，断线沿用同一授权',async()=>{
+ const url='wss://10.1.2.99:7446/codex';
+ const saved=new Map([['macDevice.v1',{url,certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}]]);
+ const app=await host(saved,undefined,{glassesOnly:true});
+ assert.equal(app.phone.length,0);assert.deepEqual(app.connections,[url]);
+ await app.reopen();assert.match(app.hud(),/任务甲/);
+ for(const visible of [false,true])app.config.visibility({target:'glasses',visible});
+ await flush();assert.deepEqual(app.connections,[url]);
+ app.drop();assert.equal(app.timeouts.size,1);
+ for(const visible of [false,true])app.config.visibility({target:'glasses',visible});
+ await flush();await app.reopen();
+ assert.deepEqual(app.connections,[url,url]);
+ assert.deepEqual(app.authorizations,[url]);
+ assert.equal(app.timeouts.size,0);
+ assert.equal(app.requests.filter(r=>r.op==='pair' && r.device==='d'.repeat(43)).length,2);
+ assert.deepEqual(writes(app),[]);
+});
+const savedProfile=()=>({flat:[0,0,1],up:[Math.sin(Math.PI/9),0,Math.cos(Math.PI/9)],left:1,frame:'imu:5',
+ right:{zero:-4,pitch:-3,reverse:false,threshold:6},leftTurn:20,rightTurn:18,nod:6.5});
+test('Mac 启动归零 · 佩戴偏移后俯仰和左右歪头归零，实测幅度和原七步记录不变',async()=>{
+ const prior=savedProfile(),before=JSON.stringify(prior),saved=new Map([['headProfile.v1',prior]]);
+ const app=await host(saved,undefined,{raw:true,clock:100000});
+ await app.connect();
+ assert.match(app.hud(),/姿态归零/);
+ posture(app,7,-8,25);assert.match(app.hud(),/保持 1 秒/);
+ posture(app,7,-8,1);assert.match(app.mobile(),/已归零/);
+ assert.match(app.mobile(),/右歪 6° · 点头 6.5°/);
+ await app.press('试头控');posture(app,7,-8,5);
+ assert.match(app.hud(),/[抬低]头 0.0°/);assert.match(app.hud(),/[左右]歪 0.0°/);
+ await app.press('结束试用');posture(app,7,-8,8);posture(app,0,-8,12);await flush();
+ assert.match(app.hud(),/任务乙/);
+ await app.press('重新归零');posture(app,-6,6,26);
+ await app.press('试头控');posture(app,-6,6,5);
+ assert.match(app.hud(),/[抬低]头 0.0°/);assert.match(app.hud(),/[左右]歪 0.0°/);
+ assert.equal(JSON.stringify(saved.get('headProfile.v1')),before);
+ assert.deepEqual(writes(app),[]);assert.equal(app.config.audioSources,undefined);
+});
+test('Mac 启动归零 · 晃动、异常角度、断流和转脸均不计时，无误唤醒或录音',async()=>{
+ const app=await host(new Map([['headProfile.v1',savedProfile()]]),undefined,{raw:true,clock:100000});
+ await app.connect();posture(app,0,24,32);
+ assert.match(app.hud(),/偏离平视/);
+ for(let i=0;i<40;i++)rollSample(app,i%2?4:-4);
+ posture(app,0,0,20);app.config.clock+=600;posture(app,0,0,20);
+ for(const rate of [-2,2])for(let i=0;i<9;i++){
+  app.config.clock+=40;app.imu(pose(0),{x:0,y:0,z:rate,clockId:5,timestampUs:app.config.clock*1000});
+ }
+ posture(app,0,0,16);assert.match(app.hud(),/姿态归零/);
+ posture(app,0,0,12);await flush();assert.match(app.hud(),/任务甲/);
+ assert.equal(app.config.audioSources,undefined);assert.deepEqual(writes(app),[]);
+});
+test('Mac 手动归零 · 取消、超时、隐藏后旧回调不生效，重新打开按本次姿势归零',async()=>{
+ const saved=new Map([['headProfile.v1',{...savedProfile(),frame:'motion',left:0}]]);
+ const app=await host(saved,undefined,{clock:100000});
+ const hold=(v,n)=>{for(let i=0;i<n;i++){app.config.clock+=250;app.config.motion({acceleration:pose(v)});}};
+ hold(-10,5);assert.match(app.mobile(),/已归零/);
+ await app.press('重新归零');hold(4,3);await app.press('取消归零');
+ await app.press('重新归零');const timeout=[...app.timeouts.values()][0];timeout();
+ assert.match(app.mobile(),/保留原零点/);
+ await app.press('试头控');hold(-10,2);assert.match(app.hud(),/[抬低]头 0.0°/);
+ await app.press('结束试用');await app.press('重新归零');
+ const late=[...app.timeouts.values()].at(-1);
+ app.config.visibility({target:'glasses',visible:false});
+ app.config.visibility({target:'glasses',visible:true});await flush();late();
+ hold(8,5);assert.match(app.mobile(),/已归零/);
+ await app.press('试头控');hold(8,2);assert.match(app.hud(),/[抬低]头 0.0°/);
+ assert.deepEqual(writes(app),[]);
+});
+test('Mac 归零期间按下仍能说话，录音和倒计时不允许重设零点',async()=>{
+ const app=await simulatedVoice('短句',new Map([['headProfile.v1',{...savedProfile(),frame:'motion',left:0}]]));
+ assert.match(app.hud(),/姿态归零/);await app.click();
+ assert.match(app.hud(),/录音中/);await app.press('重新归零');
+ assert.doesNotMatch(app.hud(),/姿态归零/);app.say();await app.pause();await app.press('重新归零');
+ assert.match(app.hud(),/秒后发送/);await app.left();
+ assert.deepEqual(writes(app),[]);
 });

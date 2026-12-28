@@ -1,3 +1,4 @@
+import {knownMac,LocalWss} from './LocalWss';
 import { privateEndpoint, grantError } from './PairEndpoint';
 import { MotionCheck, rawLabel, explain, type Step } from './MotionCheck';
 import {
@@ -64,7 +65,7 @@ let blockedHint = '';
 let wheelKeys: string[] = [];
 let learning: string[] | undefined;
 let voiceVersion = 0;
-let socket: WebSocket | undefined;
+let socket: WebSocket | LocalWss | undefined;
 let connecting = false;
 let nextId = 0;
 const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
@@ -154,6 +155,23 @@ async function changeGesture(nod:boolean) {
   finally {savingPrefs=false;}
 }
 const learnLabel = state('校准头控');
+const zeroLabel = state('重新归零');
+function canZero() {
+  return lensMounted && appContext.isSceneVisible('glasses') && head.enabled &&
+    !head.calibrating && !motionCheck.busy && !trial && !learning && !submitting &&
+    !voiceThread && !voiceBusy && !draft.get() && !uncertain && !newSource && countdown===undefined;
+}
+function zeroHead() {
+  if(head.zeroing){head.cancelZero();return;}
+  if(!head.enabled){status.set('请先打开镜片并校准头控');return;}
+  if(!canZero()){status.set('请先结束当前操作');return;}
+  head.beginZero();
+}
+async function resumeHead() {
+  await head.start();
+  if(trial)head.preview(true);
+  else if(canZero())head.beginZero();
+}
 const limitsLabel=state('');
 const controlLabel = state('关闭头控');
 const angleText = state('');
@@ -208,11 +226,12 @@ const head = new HeadControl(s => {headInfo.set(s);limitsLabel.set(head.limits);
     void voice(true).catch(report);
   } else if (action === 'nod' && nodEnabled && countdown !== undefined && lensOpacity.get()) confirmByNod?.();
 }, text=>{
+  zeroLabel.set(head.zeroing?'取消归零':'重新归零');
   angleText.set(text);
   angleHeight.set(text?62:0);
   const active=!!text && head.calibrating;
   learnLabel.set(active?'取消校准':'校准头控');
-  trialLabel.set(active?(head.turning?'重新归零':head.canReuse?'沿用基础':'重做本步'):trial?'结束试用':'试头控');
+  trialLabel.set(active?(head.turning?'转脸归零':head.canReuse?'沿用基础':'重做本步'):trial?'结束试用':'试头控');
   controlLabel.set(active?(head.turning || head.adjusting?'跳过本步':'校准提示'):'关闭头控');
   drawGlass();
 });
@@ -235,7 +254,7 @@ function checkMotion() {
         if(probeText.get()===detail)probeText.set(detail+' · 已同步');
       }).catch(()=>undefined);
     }
-    if (active && code==='OK' && lensMounted && appContext.isSceneVisible('glasses')) void head.start();
+    if (active && code==='OK' && lensMounted && appContext.isSceneVisible('glasses')) void resumeHead();
   };
   if (!lensMounted || !appContext.isSceneVisible('glasses')) {complete('SCENE','HIDDEN');return;}
   head.stop();
@@ -294,7 +313,7 @@ function armSleep() {
 }
 
 function sleepLens() {
-  if (voiceThread || voiceBusy || learning || head.calibrating || motionCheck.busy || submitting || connecting) return;
+  if (voiceThread || voiceBusy || learning || head.calibrating || head.zeroing || motionCheck.busy || submitting || connecting) return;
   holdDraft();
   timers.clearInterval(idleTimer);
   idleTimer = undefined;
@@ -316,7 +335,7 @@ function interact() {
 
 function toggleSleep() {
   if (lensOpacity.get() === 0) interact();
-  else if (voiceThread || voiceBusy || learning || head.calibrating || motionCheck.busy || submitting || connecting) status.set('操作结束后可休眠');
+  else if (voiceThread || voiceBusy || learning || head.calibrating || head.zeroing || motionCheck.busy || submitting || connecting) status.set('操作结束后可休眠');
   else sleepLens();
 }
 
@@ -425,6 +444,14 @@ type Connection = {url:string; certificateSha256:string; token?:string; device?:
 const pairKey='macDevice.v1';
 const macState=state('首次扫码后，下次自动连接');
 let booted=false, changingPair=false;
+let sessionGrant:Pick<Connection,'url'|'certificateSha256'>|undefined;
+async function authorizeMac(link:Connection,version:number,explicit=false) {
+  const {url,certificateSha256}=link;
+  if(!explicit && (knownMac(link) || (sessionGrant?.url===url && sessionGrant.certificateSha256===certificateSha256)))return;
+  sessionGrant=undefined;
+  await webSocketTrust.authorize({url,certificateSha256});
+  if(version===connectionVersion)sessionGrant={url,certificateSha256};
+}
 let writeChain=Promise.resolve();
 function persist(device?:Connection) {
   const action=writeChain.then(()=>device?.device ?
@@ -449,12 +476,13 @@ async function restoreMac(manual=false) {
        !/^[A-Za-z0-9_-]{43}$/.test(saved.device)) {
       macState.set('记录无效 · 请重新扫码');return;
     }
-    macState.set('正在自动连接 Mac · 如有提示请确认');
+    macState.set('正在自动连接已配对的 Mac');
+    if(!draft.get())showText(['正在自动连接 Mac…']);
     const restored={url:saved.url,certificateSha256:saved.certificateSha256,device:saved.device};
     try {
-      await webSocketTrust.authorize({url:restored.url,certificateSha256:restored.certificateSha256});
+      await authorizeMac(restored,version);
     } catch (error) {
-      if(version===connectionVersion)macState.set(grantError(error));
+      if(version===connectionVersion){macState.set(grantError(error));if(!draft.get())showText([grantError(error)]);}
       return;
     }
     if(version!==connectionVersion)return;
@@ -475,6 +503,7 @@ async function forgetMac() {
     if(revoke)await request({op:'forgetDevice'}).catch(()=>undefined);
     socket?.close();
     await persist();
+    sessionGrant=undefined;
     try {await webSocketTrust.revoke();}catch{/* no remaining host grant */}
     macState.set('已忘记这台 Mac · 下次需要扫码');
   } catch {macState.set('本机记录删除失败 · 请重试');}
@@ -502,7 +531,7 @@ function retry() {
   reconnect=timers.setTimeout(()=>{
     reconnect=undefined;
     if(socket||connecting||version!==connectionVersion)return;
-    void webSocketTrust.authorize({url:saved.url,certificateSha256:saved.certificateSha256}).then(()=>{
+    void authorizeMac(saved,version).then(()=>{
       if(!socket&&!connecting&&version===connectionVersion)openConnection(saved);
     }).catch(()=>{if(version===connectionVersion){cancelRetry();status.set('证书授权未完成，请重扫 Mac 配对码');}});
   },pause);
@@ -777,7 +806,7 @@ async function pairComputer(source: 'scan' | 'paste' | 'manual') {
     if (attempt!==connectionVersion) return;
     macState.set('扫码识别 · '+url.slice(6,-6));
     status.set('请在手机上确认配对');
-    try { await webSocketTrust.authorize({ url, certificateSha256 }); }
+    try { await authorizeMac({url,certificateSha256},attempt,true); }
     catch (error) {
       if(attempt===connectionVersion) {macState.set(grantError(error));status.set(grantError(error));}
       return;
@@ -794,12 +823,13 @@ function openConnection(link:Connection) {
   const {url}=link;
   const version=connectionVersion;
   status.set('正在连接电脑…');
-  let current: WebSocket;
-  try { current = new WebSocket(url); }
-  catch {cancelRetry();macState.set('雷鸟未建立授权连接 · 请重扫或检查宿主版本');return;}
+  let current: WebSocket | LocalWss;
+  const pin=knownMac(link);
+  try { current = pin?new LocalWss(pin):new WebSocket(url); }
+  catch {sessionGrant=undefined;cancelRetry();macState.set('雷鸟未建立安全连接 · 请重扫或检查宿主版本');return;}
   socket = current;
   current.onopen = () => {
-    if (current !== socket) return;
+    if (current !== socket || version!==connectionVersion) return;
     void request<Mode & {device?:string}>(link.device ? {op:'pair',device:link.device} :
       {op:'pair',token:link.token,remember:true}).then(result => {
       if (current !== socket || version!==connectionVersion) return;
@@ -820,7 +850,7 @@ function openConnection(link:Connection) {
       return reloadThreads();
     }).catch(e=>{if(current===socket && version===connectionVersion)report(e);});
   };
-  current.onmessage = event => {
+  current.onmessage = (event:{data:unknown}) => {
     if (current !== socket || typeof event.data !== 'string') return;
     let reply: Reply;
     try { reply = JSON.parse(event.data) as Reply; }
@@ -834,7 +864,7 @@ function openConnection(link:Connection) {
     }
     if (reply.event && reply.threadId === threads[selection]?.id) updateTask();
   };
-  current.onclose = event => {
+  current.onclose = (event:{code:number;reason?:string}) => {
     if (socket !== current) return;
     socket = undefined;
     if(remembered)lostId=threads[selection]?.id??lostId;
@@ -848,7 +878,9 @@ function openConnection(link:Connection) {
     taskCode = 'offline';
     historyPages = [];
     showTask('Mac 未连接');
-    hint.set(remembered && event.code!==1008?'等待重新连接 Mac':'请在手机配对电脑');
+    const rejected=event.code===1008 && event.reason!=='pairing required';
+    const resuming=!!remembered && !rejected;
+    hint.set(resuming?'等待重新连接 Mac':'请在手机配对电脑');
     ++reading;
     for (const waiting of pending.values()) waiting.reject(new Error('电脑连接已断开'));
     pending.clear();
@@ -858,9 +890,9 @@ function openConnection(link:Connection) {
     speechInfo.set('');
     mode = {};
     title.set('Codex iO');
-    showText(['请在手机上配对电脑']);
-    status.set(event.code === 1008 ? '配对失败，请复制当前电脑配对码' : '电脑连接已断开，请重新配对');
-    if(event.code===1008) {
+    showText([resuming?'连接中断 · 正在自动重连 Mac':'请在手机上配对电脑']);
+    status.set(rejected ? '配对失效，请重新扫码' : '电脑连接已断开');
+    if(rejected) {
       if(link.device && version===connectionVersion)void persist().catch(()=>undefined);
       cancelRetry();
       macState.set('配对失效 · 请重新扫码');
@@ -1026,6 +1058,7 @@ function discardDraft() {
 
 async function voice(glassesOnly = false) {
   if (trial || voiceBusy || submitting || learning) return;
+  head.cancelZero();
   const version = voiceVersion;
   voiceBusy = true;
   if (voiceId || mic) {
@@ -1148,6 +1181,7 @@ function calibrate() {
 async function wheel(event: KeyEvent) {
   const woke = interact();
   if(motionCheck.busy){feedback('传感器检测中');return;}
+  if (head.zeroing) head.cancelZero();
   if (trial) {feedback('试头控 · 请在手机点结束试用');return;}
   const key = (event.key || '').toLowerCase();
   const id = `${event.code}/${key}`;
@@ -1206,7 +1240,10 @@ function button(label: string | State<string>, width: number, action: () => void
     if (head.calibrating && label!==learnLabel && label!==controlLabel && label!==trialLabel) {
       status.set('请先完成或取消校准');return;
     }
-    if (label===learnLabel && (countdown!==undefined || draft.get() || voiceThread || voiceBusy)) {
+    if (head.zeroing && (label===trialLabel || label==='校准波轮')) {
+      status.set('请先完成或取消归零');return;
+    }
+    if ((label===learnLabel || label===zeroLabel) && (countdown!==undefined || draft.get() || voiceThread || voiceBusy)) {
       status.set('请先结束当前操作');return;
     }
     if (label !== sleepLabel) interact();
@@ -1230,12 +1267,19 @@ export class GlassesScene extends UIScene {
 
   protected override buildContent(): UI {
     lensMounted = true;
+    void restoreMac();
     void loadIdleTime();
     void loadGestures();
-    const resumeHead = () => {void head.start().then(()=>{if(trial)head.preview(true);});};
-    if (appContext.isSceneVisible('glasses')) resumeHead();
+    if (appContext.isSceneVisible('glasses')) void resumeHead();
     const offVisibility = appContext.onSceneVisibilityChanged(event => {
-      if (event.target === 'glasses' && event.visible && !head.calibrating && !head.enabled) resumeHead();
+      if (event.target === 'glasses' && event.visible) {
+        if(!head.calibrating && !head.enabled)void resumeHead();
+        if(!socket && !connecting && remembered && reconnect!==undefined) {
+          timers.clearTimeout(reconnect);
+          reconnect=undefined;
+          openConnection(remembered);
+        }
+      }
       if (event.target === 'glasses' && !event.visible) {
         motionCheck.cancel();
         head.stop();
@@ -1342,7 +1386,7 @@ export class MobileScene extends UIScene {
       line(headInfo, this.width, 42, 15, 2, true),
       line(angleText, this.width, angleHeight, 18, 2),
       Row({}, [
-        button('检测传感器',108,checkMotion), Space(8), line('0.2.11 · 不录音',145,44,14,1,true),
+        button(zeroLabel,96,zeroHead), Space(8), button('检测传感器',108,checkMotion), Space(8), line('0.2.12',72,44,14,1,true),
       ]),
       line(probeText,this.width,80,15,4,true),
       line(title, this.width, 54, 19, 2),

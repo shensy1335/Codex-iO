@@ -17,7 +17,73 @@ const aligned = (a: Vec, b: Vec) => dot(a,b)>0.991;
 const angle=(a:Vec,b:Vec)=>Math.acos(Math.max(-1,Math.min(1,dot(a,b))))*180/Math.PI;
 const percent=(value:number,target:number)=>Math.max(0,Math.min(100,Math.floor(value*100/target)))+'%';
 
+type Basis = {flat:Vec;up:Vec};
+// Rotate the two calibration vectors together, preserving the user's pitch
+// excursion and the sensor's roll polarity. Only near-level samples reach here.
+function shiftedBasis(base:Basis,flat:Vec):Basis {
+  const k=cross(base.flat,flat), a=cross(k,base.up), b=cross(k,a);
+  const scale=1/(1+dot(base.flat,flat));
+  return {flat,up:normalize(base.up.map((n,i)=>n+a[i]+scale*b[i]))};
+}
+
 export class HeadControl {
+  private origin?:Basis;
+  private priorOrigin?:Basis;
+  private zeroTimer?:ReturnType<typeof timers.setTimeout>;
+  private window?:{anchor:Vec;sum:Vec;count:number;start:number};
+  get zeroing(){return this.zeroTimer!==undefined;}
+  beginZero() {
+    if(!this.profile || this.calibrating || this.trial || this.zeroing)return;
+    this.review(false);
+    this.yawAngle=this.raised=this.levelForUp=0;
+    this.armed=false;
+    const timer=timers.setTimeout(()=>{
+      if(this.zeroTimer===timer)this.endZero('未能稳定归零 · 保留原零点，可重试');
+    },10000);
+    this.zeroTimer=timer;
+    this.show('请自然平视，保持 1 秒\n等待稳定数据',true);
+  }
+  cancelZero() {
+    if(this.zeroing)this.endZero('已取消归零 · 保留原零点');
+  }
+  private clearZero() {
+    timers.clearTimeout(this.zeroTimer);
+    this.zeroTimer=this.window=undefined;
+  }
+  private endZero(message:string,flat?:Vec) {
+    this.clearZero();
+    this.lastGyro=this.yawAngle=this.raised=this.levelForUp=0;
+    this.review(false);
+    if(flat && this.profile) {
+      this.origin=shiftedBasis(this.profile,flat);
+      this.rollZero=0;
+      this.armed=this.tiltReady=true;
+    }
+    this.meter('');
+    this.info(message);
+  }
+  private collectZero(v:Vec,n:number,now:number) {
+    if(!this.profile)return;
+    const offset=angle(v,this.profile.flat);
+    if(offset>18 || Math.abs(n-9.81)>0.65 || (now-this.gyroAt<300 && this.speed>0.12)) {
+      this.window=undefined;
+      this.show(offset>18?'偏离平视 '+offset.toFixed(1)+'°\n请面向正前方':'请保持平视\n检测到晃动，等待稳定');
+      return;
+    }
+    if(!this.window || angle(this.window.anchor,v)>1.3) {
+      this.window={anchor:v,sum:[0,0,0],count:0,start:now};
+    }
+    const w=this.window;
+    w.count++;
+    for(let i=0;i<3;i++)w.sum[i]+=v[i];
+    const held=now-w.start;
+    if(held>=1000 && w.count>=4) {
+      this.endZero('已归零 · 本次佩戴有效',normalize(w.sum));
+    } else {
+      this.show('自然平视 · '+percent(held,1000)+'\n保持 1 秒 · 偏移 '+offset.toFixed(1)+'°');
+    }
+  }
+
   private version = 0;
   private stream?:GlassesMotion;
   private watchdog?:ReturnType<typeof timers.setInterval>;
@@ -63,7 +129,7 @@ export class HeadControl {
     const setting=this.settings.leftTilt;
     return setting?.reverse===this.reverse?setting:undefined;
   }
-  private get tiltReference(){return this.rightSetting??this.leftSetting;}
+  private get tiltReference(){return this.origin?undefined:this.rightSetting??this.leftSetting;}
   private get upThreshold(){
     const p=this.profile;
     return p ? Math.asin(Math.max(0.19,Math.sin(angle(p.flat,p.up)*Math.PI/180)*0.60))*180/Math.PI : 11;
@@ -78,6 +144,7 @@ export class HeadControl {
   private previous?: Profile;
   get canReuse(){return !!this.previous && !this.fine && !this.turning;}
   get progress(){
+    if(this.zeroing)return '姿态归零';
     if(this.fine)return this.fine.kind==='leftTilt'?'5/7 左歪':this.fine.kind==='right'?'6/7 右歪':'7/7 点头';
     if(this.turning)return this.measuringRight?'4/7 右转脸':'3/7 左转脸';
     return this.flat?'2/7 抬头':'1/7 平视';
@@ -144,6 +211,8 @@ export class HeadControl {
     timers.clearInterval(this.watchdog);
     this.watchdog=undefined;
     this.paintAt=this.centerSince=this.yawAngle=this.yawSign=this.speed=0;
+    this.origin=save?undefined:this.priorOrigin;
+    this.priorOrigin=undefined;
     this.settings=tuning(result);
     this.rollZero=this.tiltReference?.zero??0;
     this.review(false);this.armed=false;this.raised=this.levelForUp=0;
@@ -190,6 +259,8 @@ export class HeadControl {
   }
   stop() {
     this.version++;
+    this.clearZero();
+    this.origin=this.priorOrigin=undefined;
     timers.clearInterval(this.watchdog);
     this.watchdog=undefined;
     this.fine=this.previous=undefined;this.settings={};this.rollZero=0;
@@ -219,7 +290,9 @@ export class HeadControl {
 
   async start(learn=false) {
     const previous=learn ? (this.calibrating ? this.previous : this.profile) : undefined;
+    const priorOrigin=this.calibrating?this.priorOrigin:this.origin;
     this.stop();
+    if(learn)this.priorOrigin=priorOrigin;
     const id = this.version;
     this.calibrating = learn;
     let step:Step='STORE';
@@ -230,6 +303,7 @@ export class HeadControl {
         if(id!==this.version)return;
         if(g)this.gyro(g);
         if(a && usable(a))this.sample(a);
+        else if(a && this.zeroing)this.window=undefined;
       },(stage,code)=>{if(id===this.version)this.fail(explain(stage,code));});
       this.stream=stream;
       if (learn) {
@@ -453,7 +527,7 @@ export class HeadControl {
       if(now-this.levelSince>=120)this.tiltReady=true;
       // A slow lean can stay near level for seconds. Never integrate its motion into zero.
       // Use the stationary window's anchor, not the latest moving frame.
-      if(!setting && now-this.levelSince>=560 && Math.abs(roll-this.levelAnchor)<0.25 &&
+      if(!this.origin && !setting && now-this.levelSince>=560 && Math.abs(roll-this.levelAnchor)<0.25 &&
           Math.abs(this.levelAnchor)<=4.1)this.rollZero=this.levelAnchor;
       return;
     }
@@ -478,6 +552,7 @@ export class HeadControl {
     const now=Date.now(), raw=vector(a), n=length(raw);
     const reliable=n>=7.8 && n<=11.8;
     if (now-this.last>(this.calibrating?700:420) || now<this.last || !reliable) {
+      this.window=undefined;
       this.stable=undefined;this.fine?.reset();
       this.resetNod();this.resetTilt();this.raised=this.levelForUp=0;
       this.armed=false;
@@ -488,16 +563,18 @@ export class HeadControl {
       return;
     }
     const v=normalize(raw);
+    if(this.zeroing){this.collectZero(v,n,now);return;}
     if(this.calibrating && !this.fine){this.learn(v,now);return;}
     const p=this.profile;
     if(!p)return;
-    const c=dot(p.flat,v);
-    const axis=normalize(p.up.map((x,i)=>x-p.flat[i]*dot(p.flat,p.up)));
+    const {flat,up}=this.origin??p;
+    const c=dot(flat,v);
+    const axis=normalize(up.map((x,i)=>x-flat[i]*dot(flat,up)));
     const pitch=dot(axis,v);
     const deg=Math.atan2(pitch,c)*180/Math.PI;
     // The plane spanned by level and raised gravity is the pitch plane.
     const polarity=(p.left || 1)*(this.reverse?-1:1);
-    const roll=Math.atan2(dot(cross(axis,p.flat),v)*polarity,c)*180/Math.PI;
+    const roll=Math.atan2(dot(cross(axis,flat),v)*polarity,c)*180/Math.PI;
     if(this.fine) {
       const update=this.fine.sample(deg,roll,now);
       if(update)this.advance(update);
@@ -512,11 +589,11 @@ export class HeadControl {
     this.detectNod(deg,roll,now,delta);
     this.detectTilt(deg,roll,now);
     const straight=c>0.72 && Math.abs(pitch)>0.82*Math.sqrt(Math.max(0,1-c*c));
-    if(aligned(p.flat,v)) {
+    if(aligned(flat,v)) {
       if(!this.levelForUp)this.levelForUp=now;
       if(now-this.levelForUp>=120)this.armed=true;
     } else this.levelForUp=0;
-    if (this.armed && straight && pitch>Math.max(0.19,dot(p.up,axis)*0.60)) {
+    if (this.armed && straight && pitch>Math.max(0.19,dot(up,axis)*0.60)) {
       if(!this.raised)this.raised=now;
       else if (now-this.raised>=230) {this.armed=false;this.perform('up');}
     } else this.raised=0;
@@ -536,12 +613,16 @@ export class HeadControl {
       const good=same && dt>0 && dt<0.16;
       this.clock=g.clockId;
       this.lastGyro=g.timestampUs;
+      if(this.zeroing) {
+        if(this.speed>0.12)this.window=undefined;
+        return;
+      }
       if(this.turning) {
         this.learnTurn(vector(g),same?dt:0,now);
         return;
       }
       if(this.trial && this.profile && good) {
-        const rate=dot(vector(g),this.profile.flat);
+        const rate=dot(vector(g),this.origin?.flat??this.profile.flat);
         if(Math.abs(rate)>0.035)this.yawAngle+=rate*dt*180/Math.PI;
       }
       if(!good)this.resetTurn();
@@ -550,7 +631,7 @@ export class HeadControl {
 
   }
   private rotation(g:Vec,dt:number) {
-    const now=Date.now(), flat=this.profile?.flat ?? this.flat;
+    const now=Date.now(), flat=this.origin?.flat ?? this.profile?.flat ?? this.flat;
     if(!flat || now<this.ignoreUntil || now-this.last>350 || !Number.isFinite(length(g)))return;
     const rate=dot(g,flat);
     if(!this.turnStart) {

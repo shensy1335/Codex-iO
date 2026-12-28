@@ -1,4 +1,4 @@
-// The Host must approve this exact endpoint and certificate before any credential is sent.
+// Both the paired Host path and the signed local TLS path require an exact private endpoint.
 export function privateEndpoint(url: unknown): url is string {
   if (typeof url !== 'string') return false;
   const parts = /^wss:\/\/(\d{1,3}(?:\.\d{1,3}){3}):7446\/codex$/.exec(url);

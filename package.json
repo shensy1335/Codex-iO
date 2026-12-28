@@ -10,7 +10,7 @@
     "build:sensevoice": "sh build-sensevoice.sh sensevoice",
     "bridge:io": "node bridge.mjs --follow --port 7446 --qr --sensevoice",
     "test": "npm run check && npm run build:compat && npm run test:logic && npm run build:mac && npm run test:mac",
-    "test:logic": "node --test task-status.test.mjs bridge.test.mjs network.test.mjs ui.test.mjs operation-store.test.mjs new-chats.test.mjs glasses-mic.test.mjs wetype-speech.test.mjs sensevoice.test.mjs",
+    "test:logic": "node --test task-status.test.mjs bridge.test.mjs network.test.mjs local-wss.test.mjs ui.test.mjs operation-store.test.mjs new-chats.test.mjs glasses-mic.test.mjs wetype-speech.test.mjs sensevoice.test.mjs",
     "test:desktop": "node bridge.mjs --check-codex --sensevoice",
     "resources": "rapp resources",
     "lint": "rapp lint",

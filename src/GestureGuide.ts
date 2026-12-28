@@ -40,13 +40,13 @@ export class GestureGuide {
     const action=right?'右耳靠向右肩':'自然低头';
     if(this.step===1) {
       if(Math.abs(roll)>10 || Math.abs(pitch)>15) {
-        this.reset();this.show('1/3 面向正前方\n请回到自然平视姿势');return;
+        this.reset();this.show('面向正前方\n请回到自然平视姿势');return;
       }
       const progress=this.stable(axis,other,now,520);
-      this.show('1/3 自然平视 · '+progress+'%\n'+this.name+'起点 '+axis.toFixed(1)+'°');
+      this.show('自然平视 · '+progress+'%\n'+this.name+'起点 '+axis.toFixed(1)+'°');
       if(progress===100) {
         this.level=this.sum/this.frames;this.straight=this.sumOther/this.frames;
-        this.step=2;this.reset();this.show('2/3 '+action+'\n到舒服的位置稍停',true);
+        this.step=2;this.reset();this.show(action+'\n到舒服的位置稍停',true);
       }
       return;
     }
@@ -59,20 +59,20 @@ export class GestureGuide {
       else if(delta>28)hint='幅度太大 · 放松一点';
       else if(drift>(right?Math.min(delta,10):6) || (!right && Math.abs(roll)>8))
         hint=right?'头别低，右耳靠向右肩':'请直着点头，不要歪头';
-      if(hint){this.reset();this.show('2/3 '+live+'\n'+hint);return;}
+      if(hint){this.reset();this.show(live+'\n'+hint);return;}
       const progress=this.stable(delta,other,now,right?320:160);
-      this.show('2/3 '+live+'\n稍停 · '+progress+'%');
+      this.show(live+'\n稍停 · '+progress+'%');
       if(progress===100) {
         this.peak=this.sum/this.frames;
-        this.step=3;this.reset();this.show('3/3 请慢慢回正\n已测 '+this.peak.toFixed(1)+'°',true);
+        this.step=3;this.reset();this.show('请慢慢回正\n已测 '+this.peak.toFixed(1)+'°',true);
       }
       return;
     }
     if(Math.abs(delta)>3 || drift>5){
-      this.reset();this.show('3/3 请回正 · '+live+'\n回到起点 3° 内');return;
+      this.reset();this.show('请回正 · '+live+'\n回到起点 3° 内');return;
     }
     const progress=this.stable(delta,other,now,160);
-    this.show('3/3 回正 · '+progress+'%\n已测 '+this.peak.toFixed(1)+'°');
+    this.show('回正 · '+progress+'%\n已测 '+this.peak.toFixed(1)+'°');
     if(progress<100)return;
     const threshold=Math.max(5.5,Math.min(right?10:12,Math.round(this.peak*7.5)/10));
     return right ? {right:{zero:this.level,pitch:this.straight,reverse:this.reverse,threshold}} : {nod:threshold};

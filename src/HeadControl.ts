@@ -57,35 +57,71 @@ export class HeadControl {
   get limits(){
     return '右歪 '+(this.rightSetting?.threshold??8)+'° · 点头 '+(this.settings.nod??7)+'°';
   }
-  startGuide(kind:GuideKind) {
-    if(!this.profile || this.calibrating || this.trial)return;
+  private previous?: Profile;
+  get canReuse(){return !!this.previous && !this.fine && !this.turning;}
+  get progress(){
+    return this.fine?.kind==='right'?'4/5 右歪':this.fine?'5/5 点头':
+      this.turning?'3/5 转脸':this.flat?'2/5 抬头':'1/5 平视';
+  }
+  private startGuide(kind:GuideKind) {
+    if(!this.profile || !this.calibrating)return;
     this.review(false);
     this.fine=new GestureGuide(kind,this.reverse,(text,force)=>this.show(text,force));
-    this.calibrating=true;
-    this.guide('校准'+this.fine.name+' · 不录音，不发送');
-    this.show('1/3 自然平视\n保持半秒',true);
-    this.watchdog=timers.setInterval(()=>{
-      if(this.fine && Date.now()-this.last>2500)this.show('等待眼镜传感器数据\n可取消后重试',true);
-    },1000);
+    this.guide(this.progress+' · '+(kind==='right'?'右耳靠向右肩再回正':'自然低头再回正'));
+    this.show('自然平视 · 保持半秒\n准备'+this.fine.name,true);
   }
-  endGuide(update?:Tuning) {
-    if(!this.fine||!this.profile)return;
-    const name=this.fine.name;
-    this.fine=undefined;this.calibrating=false;
-    timers.clearInterval(this.watchdog);this.watchdog=undefined;
-    this.review(false);this.armed=false;this.raised=0;this.ignoreUntil=Date.now()+500;
-    if(update) {
-      this.settings={...this.settings,...update};
-      this.profile={...this.profile,...update};
-      this.rollZero=this.rightSetting?.zero??0;
-      const saved=this.profile;
-      void storage.set(key,saved).catch(()=>{
-        if(saved===this.profile)this.prompt('保存失败 · 本次有效');
-      });
+  retryStep() {
+    if(!this.calibrating)return;
+    if(this.fine){this.startGuide(this.fine.kind);return;}
+    if(this.turning){this.recenter();return;}
+    this.stable=undefined;
+    this.since=0;
+    this.show('重新测量 · '+this.progress,true);
+  }
+  reuseBase() {
+    if(!this.calibrating || !this.canReuse || !this.previous)return;
+    this.profile={...this.previous};
+    this.startGuide('right');
+  }
+  cancel() {
+    if(!this.calibrating)return;
+    if(!this.previous){
+      this.stop();
+      this.info('请重新校准头控');
+      this.prompt('已取消校准');
+      return;
     }
+    this.profile=this.previous;
+    this.complete(false);
+  }
+  skipStep() {
+    if(this.turning)this.finish(0);
+    else if(this.fine)this.advance();
+  }
+  private advance(update?:Tuning) {
+    if(!this.fine||!this.profile)return;
+    if(update)this.profile={...this.profile,...update};
+    if(this.fine.kind==='right')this.startGuide('nod');
+    else this.complete(true);
+  }
+  private complete(save:boolean) {
+    const result=this.profile;
+    if(!result)return;
+    this.fine=this.previous=this.flat=this.up=this.stable=undefined;
+    this.calibrating=this.trial=this.centered=false;
+    timers.clearInterval(this.watchdog);
+    this.watchdog=undefined;
+    this.paintAt=this.centerSince=this.yawAngle=this.yawSign=this.speed=0;
+    this.settings=tuning(result);
+    this.rollZero=this.rightSetting?.zero??0;
+    this.review(false);this.armed=false;this.raised=0;
+    this.ignoreUntil=Date.now()+500;
     this.meter('');
     this.describe();
-    this.prompt(update?name+'校准完成 · '+this.limits:'已取消校准 · 保留原设置');
+    this.prompt(save?'已校准 · '+this.limits:'已取消校准 · 保留原设置');
+    if(save)void storage.set(key,result).catch(()=>{
+      if(result===this.profile)this.prompt('保存失败 · 本次有效');
+    });
   }
   private down = 0;
   private neutral = 0;
@@ -124,7 +160,7 @@ export class HeadControl {
     this.version++;
     timers.clearInterval(this.watchdog);
     this.watchdog=undefined;
-    this.fine=undefined;this.settings={};this.rollZero=0;
+    this.fine=this.previous=undefined;this.settings={};this.rollZero=0;
     this.trial=this.centered=false;
     this.paintAt=this.centerSince=this.gyroAt=this.yawAngle=this.yawSign=this.speed=0;
     this.meter('');
@@ -149,6 +185,7 @@ export class HeadControl {
   private guide(message:string) { this.info(message); this.prompt(message); }
 
   async start(learn=false) {
+    const previous=learn ? (this.calibrating ? this.previous : this.profile) : undefined;
     this.stop();
     const id = this.version;
     this.calibrating = learn;
@@ -176,8 +213,9 @@ export class HeadControl {
       await stream.open();
       if(id!==this.version)return;
       this.frame=stream.frame;
+      if(previous && previous.frame===this.frame)this.previous=previous;
       step='DATA';
-      if (learn) {this.guide('头控 1 · 平视保持 1 秒');this.show('保持平视 · 等待第一帧数据',true);}
+      if (learn) {this.guide('1/5 平视保持 1 秒');this.show('保持平视 · 等待第一帧数据',true);}
       else if (stored && stored.frame===this.frame && valid(stored.flat) && valid(stored.up) &&
                [0,-1,1].includes(stored.left) && dot(stored.flat,stored.up)<0.975 && dot(stored.flat,stored.up)>0.63) {
         this.profile = stored;
@@ -193,19 +231,12 @@ export class HeadControl {
   }
   private finish(left:number) {
     if(!this.flat || !this.up)return;
+    // A fresh basis invalidates the old roll zero. Keep the user's thresholds on skip.
+    const old=tuning(this.previous);
     this.profile={flat:this.flat,up:this.up,left,frame:this.frame};
-    this.calibrating=false;
-    timers.clearInterval(this.watchdog);
-    this.watchdog=undefined;
-    this.trial=this.centered=false;
-    this.paintAt=this.centerSince=this.gyroAt=this.yawAngle=this.yawSign=this.speed=0;
-    this.meter('');
-    const id=this.version;
-    void storage.set(key,this.profile).catch(()=>{if(id===this.version)this.info('头控仅本次有效 · 保存失败');});
-    this.describe();
-    this.prompt(left?'已校准 · 右摇说话 · 左摇取消':'已校准 · 左右请用波轮');
-    this.ignoreUntil=Date.now()+1400;
-    this.resetTurn();
+    if(old.nod!==undefined)this.profile.nod=old.nod;
+    if(old.right && old.right.reverse===this.reverse)this.profile.right={...old.right,zero:0,pitch:0};
+    this.startGuide('right');
   }
   private show(text:string,force=false) {
     const now=Date.now();
@@ -222,7 +253,7 @@ export class HeadControl {
         const held=this.centerSince ? now-this.centerSince : 0;
         if(held>=240) {
           this.centered=true;
-          this.guide('第 3 步 · 向左转脸 · 按下重新归零');
+          this.guide('3/5 向左转脸 · 按下重新归零');
           this.show('转头 0°  /  目标 20°\n保持平视，慢慢向左转脸',true);
         } else {
           this.show('偏离平视 '+Math.round(tilt)+'°  /  回到 8° 内\n'+
@@ -251,7 +282,7 @@ export class HeadControl {
     if (!this.flat) {
       this.flat=v;
       this.stable=undefined;
-      this.guide('头控 2 · 正向抬头约 20° 保持 1 秒');
+      this.guide('2/5 正向抬头约 20° 保持 1 秒');
       this.show('抬头 0.0°  /  目标 15–40°\n慢慢抬头，保持稳定',true);
     } else {
       this.up=v;
@@ -261,14 +292,13 @@ export class HeadControl {
   }
 
   get turning(){return this.calibrating && !this.fine && !!this.up;}
-  skipTurn(){if(this.turning)this.finish(0);}
   recenter() {
     if(!this.turning)return;
     this.centered=false;
     this.centerSince=0;
     this.yawAngle=0;
     this.yawSign=0;
-    this.guide('头控 3 · 回正后向左转脸再回正');
+    this.guide('3/5 回正后向左转脸再回正');
     this.show('请先回到平视位置\n静止片刻后开始测角',true);
   }
 
@@ -291,7 +321,7 @@ export class HeadControl {
     }
     if(!this.yawSign && degrees>=20) {
       this.yawSign=Math.sign(this.yawAngle);
-      this.guide('第 3 步 · 已达标 · 慢慢转回正前方');
+      this.guide('3/5 已达标 · 慢慢转回正前方');
       this.show('转头 '+degrees.toFixed(1)+'°  /  已达标\n请回正至 8° 内',true);
     } else if(this.yawSign && this.yawAngle*this.yawSign<=8) {
       this.finish(this.yawSign);
@@ -408,7 +438,7 @@ export class HeadControl {
     const roll=Math.atan2(dot(cross(axis,p.flat),v)*polarity,c)*180/Math.PI;
     if(this.fine) {
       const update=this.fine.sample(deg,roll,now);
-      if(update)this.endGuide(update);
+      if(update)this.advance(update);
       return;
     }
     if(this.trial) {

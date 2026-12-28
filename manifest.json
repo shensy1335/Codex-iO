@@ -1,6 +1,6 @@
 {
   "package": "com.example.codexio",
-  "version": "0.2.8+19",
+  "version": "0.2.9+20",
   "name": "@string/app_name",
   "lang": "system",
   "icon": "res/app_icon.svg",

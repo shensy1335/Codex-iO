@@ -1264,6 +1264,13 @@ test('Mac 按下立即发，左转撤销，编辑、断开、隐藏和计时中�
 });
 
 const pose=angle=>({x:9.81*Math.sin(angle*Math.PI/180),y:0,z:9.81*Math.cos(angle*Math.PI/180)});
+async function skipFineSteps(app) {
+  assert.match(app.hud(),/4\/5 右歪/);
+  await app.press('跳过本步');
+  assert.match(app.hud(),/5\/5 点头/);
+  await app.press('跳过本步');
+}
+
 async function calibrated(raw,sign=1,saved) {
   const app=await simulatedVoice('测试说话',saved);
   app.config.raw=raw;
@@ -1284,6 +1291,7 @@ async function calibrated(raw,sign=1,saved) {
     app.hold(0,10);
     app.shake(sign);
   }
+  await skipFineSteps(app);
   assert.match(app.hud(),/已校准/);
   app.hold(0,raw?42:7);
   return app;
@@ -1428,6 +1436,7 @@ test('Mac 普通接口无句柄，原始 IMU 仅支持传感器坐标和加速�
   await app.press('校准头控');
   function hold(degrees){for(let i=0;i<24;i++){app.config.clock+=40;app.imu(pose(degrees));}}
   hold(0);hold(22);
+  await skipFineSteps(app);
   assert.match(app.hud(),/已校准/);
   hold(0);await app.fire(30000);
   assert.equal(app.hud(),'');
@@ -1506,6 +1515,7 @@ test('Mac 第三步可慢速转头并停留超过 35 秒，两种方向均显示
     app.feed(0,30,-sign*10);
     assert.doesNotMatch(app.hud(),/已校准/);
     app.feed(0,25,-sign*10);
+    await skipFineSteps(app);
     assert.match(app.hud(),/已校准/);
     assert.doesNotMatch(app.hud(),/目标 20°/);
     assert.deepEqual(writes(app),[]);
@@ -1532,6 +1542,7 @@ test('Mac 校准第三步按下只归零，超长采样间隔不伪造转角，�
   await app.press('重新归零');
   app.feed(0,12);
   await app.press('跳过左右');
+  await skipFineSteps(app);
   assert.match(app.hud(),/已校准/);
   assert.match(app.mobile(),/左右头控不可用/);
   app.feed(0,40);
@@ -1782,24 +1793,33 @@ test('Mac 轻右歪 · 三轴低频可触发，左歪仍需原幅度和时长，
 function posture(app,roll,pitch,n) {
   for(let i=0;i<n;i++)rollSample(app,roll,pitch);
 }
-test('Mac 单项校准 · 右歪与低头独立保存，回正前不写入，校准不录音不发任务',async()=>{
- const saved=new Map(), app=await calibrated(true,1,saved);
- await app.press('校准右歪');
- assert.match(app.hud(),/1\/3 自然平视/);
- posture(app,4,-5,15);await app.click();await app.right();
- posture(app,12,-5,12);
+test('Mac 连续校准 · 一次进入五步，右歪和点头回正后统一保存，途中不录音或发送',async()=>{
+ const saved=new Map(),app=await simulatedVoice('测试说话',saved);
+ app.config.raw=true;
+ assert.ok(!app.phone.some(el=>['校准右歪','校准点头'].includes(value(el.props.label))));
+ await app.press('校准头控');
+ assert.match(app.hud(),/1\/5 平视/);
+ posture(app,0,0,24);assert.match(app.hud(),/2\/5 抬头/);
+ posture(app,0,21,24);assert.match(app.hud(),/3\/5 转脸/);
+ posture(app,0,0,12);
+ for(const rate of [2,-2])for(let i=0;i<7;i++){
+   app.config.clock+=40;
+   app.imu(pose(0),{x:0,y:0,z:rate,clockId:5,timestampUs:app.config.clock*1000});
+ }
+ assert.match(app.hud(),/4\/5 右歪/);
+ posture(app,4,-5,15);await app.click();
+ assert.match(app.hud(),/自然平视/);
+ posture(app,4,-5,15);posture(app,12,-5,12);
  assert.match(app.hud(),/方向相反/);
  posture(app,-4,-5,10);
- assert.match(app.hud(),/3\/3 请.*回正/);
- assert.equal(saved.get('headProfile.v1').right,undefined);
+ assert.match(app.hud(),/请.*回正/);
+ assert.equal(saved.has('headProfile.v1'),false);
  posture(app,4,-5,6);await flush();
- assert.equal(saved.get('headProfile.v1').right.threshold,6);
- assert.match(app.mobile(),/右歪 6°/);
- assert.match(app.hud(),/右歪校准完成/);
- await app.press('校准点头');
+ assert.match(app.hud(),/5\/5 点头/);
+ assert.equal(saved.has('headProfile.v1'),false);
  posture(app,0,-3,15);posture(app,0,-11,6);await flush();
- assert.match(app.hud(),/3\/3 请.*回正/);
- assert.equal(saved.get('headProfile.v1').nod,undefined);
+ assert.match(app.hud(),/请.*回正/);
+ assert.equal(saved.has('headProfile.v1'),false);
  posture(app,0,-3,7);await flush();
  const result=saved.get('headProfile.v1');
  assert.equal(result.right.threshold,6);assert.equal(result.nod,6);
@@ -1812,41 +1832,63 @@ test('Mac 单项校准 · 右歪与低头独立保存，回正前不写入，校
  posture(next,4,-5,10);posture(next,-2.4,-5,7);await flush();
  assert.match(next.hud(),/任务乙/);
  await app.click();app.say();await app.pause();
- app.hold(-3,10);app.hold(-9.5,5);
+ posture(app,0,-3,10);posture(app,0,-9.5,5);
  await flush();assert.deepEqual(writes(app),[]);
- app.hold(-3,6);await flush();assert.deepEqual(app.sends(),[['a','测试说话']]);
+ posture(app,0,-3,6);await flush();assert.deepEqual(app.sends(),[['a','测试说话']]);
 });
-test('Mac 单项校准 · 取消、切到后台、中断、关闭点头都不会替换原值或开启确认',async()=>{
+async function reuse(app,kind) {
+ await app.press('校准头控');await app.press('沿用基础');
+ assert.match(app.hud(),/4\/5 右歪/);
+ if(kind==='nod'){await app.press('跳过本步');assert.match(app.hud(),/5\/5 点头/);}
+}
+test('Mac 沿用基础校准 · 取消、切到后台、中断、关闭点头都不会替换原值或开启确认',async()=>{
  const saved=new Map(),app=await calibrated(true,1,saved);
  const old=saved.get('headProfile.v1');
  await app.press('点头确认 · 开');
- await app.press('校准右歪');lean(app,0,15);lean(app,-7,10);
- await app.press('取消右歪');assert.equal(saved.get('headProfile.v1'),old);
- await app.press('校准点头');app.hold(0,15);app.hold(-8,3);
- app.config.clock+=3000;await app.fire(1000);
- assert.match(app.hud(),/等待眼镜传感器/);
+ await reuse(app,'right');lean(app,0,15);lean(app,-7,10);
+ await app.press('取消校准');assert.equal(saved.get('headProfile.v1'),old);
+ await reuse(app,'nod');app.hold(0,15);app.hold(-8,3);
+ app.config.clock+=3200;await app.fire(1000);
+ assert.match(app.hud(),/等待加速度数据/);
  app.hold(-8,2);app.hold(0,8);
  assert.equal(saved.get('headProfile.v1'),old);
  await app.left();assert.match(app.hud(),/保留原设置/);
- await app.press('校准点头');app.hold(0,15);app.hold(-8,6);app.hold(0,6);await flush();
+ await reuse(app,'nod');app.hold(0,15);app.hold(-8,6);app.hold(0,6);await flush();
  assert.equal(saved.get('headProfile.v1').nod,6);
  assert.equal(saved.get('gestureSettings.v1').nod,false);
  await app.click();app.say();await app.pause();
  app.hold(0,10);app.hold(-10,6);app.hold(0,6);await flush();
  assert.deepEqual(writes(app),[]);
  await app.left();
- await app.press('校准右歪');lean(app,0,15);lean(app,-11,12);
+ await reuse(app,'right');lean(app,0,15);lean(app,-11,12);
  app.config.visibility({target:'glasses',visible:false});
  await flush();assert.equal(saved.get('headProfile.v1').right,undefined);
  assert.deepEqual(writes(app),[]);
 });
-test('Mac 单项校准 · 三轴测到小幅低头仍保留安全下限，校准中禁止波轮提交',async()=>{
+test('Mac 沿用基础校准 · 三轴测到小幅低头仍保留安全下限，校准中禁止波轮提交',async()=>{
  const saved=new Map(),app=await calibrated(false,1,saved);
- await app.press('校准点头');app.hold(0,4);app.hold(-3,5);
+ await reuse(app,'nod');app.hold(0,4);app.hold(-3,5);
  assert.match(app.hud(),/至少 6°/);
  await app.click();await app.press('发送');
+ assert.match(app.hud(),/自然平视/);app.hold(0,4);
  app.hold(-6.4,2);app.hold(0,2);await flush();
  assert.equal(saved.get('headProfile.v1').nod,5.5);
  assert.equal(app.config.audioSources,undefined);
  assert.deepEqual(writes(app),[]);
+});
+
+test('Mac 校准头控 · 已有记录可沿用基础，最后一步取消回滚，跳过保留原值',async()=>{
+ const saved=new Map(),app=await calibrated(true,1,saved);
+ const old=saved.get('headProfile.v1');
+ await reuse(app,'right');lean(app,0,15);lean(app,-8,10);lean(app,0,6);
+ assert.match(app.hud(),/5\/5 点头/);
+ await app.press('取消校准');
+ assert.equal(saved.get('headProfile.v1'),old);
+ assert.match(app.mobile(),/右歪 8° · 点头 7°/);
+ await reuse(app,'right');lean(app,0,15);lean(app,-8,10);lean(app,0,6);
+ await app.right();
+ assert.equal(saved.get('headProfile.v1').right.threshold,6);
+ await reuse(app,'right');await app.right();await app.right();
+ assert.equal(saved.get('headProfile.v1').right.threshold,6);
+ assert.equal(app.config.audioSources,undefined);assert.deepEqual(writes(app),[]);
 });

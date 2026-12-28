@@ -124,26 +124,17 @@ async function changeGesture(nod:boolean) {
   finally {savingPrefs=false;}
 }
 const learnLabel = state('校准头控');
-const rightLabel=state('校准右歪');
-const downLabel=state('校准点头');
 const limitsLabel=state('右歪 8° · 点头 7°');
-function guideGesture(kind:'right'|'nod') {
-  if(head.adjusting===kind){head.endGuide();return;}
-  if(!prefsLoaded || !head.enabled || !lensMounted || !appContext.isSceneVisible('glasses')){
-    feedback('请先打开镜片并完成基础头控校准');return;
-  }
-  if(voiceThread || voiceBusy || submitting || learning || draft.get() || uncertain || newSource ||
-     transcript || countdown!==undefined || trial || savingPrefs) {
-    feedback('请先结束当前操作');return;
-  }
-  head.startGuide(kind);
-}
 const controlLabel = state('关闭头控');
 const angleText = state('');
 const angleHeight = state(0);
 let trial = false;
 function testHead() {
-  if (head.turning) {head.recenter();return;}
+  if (head.calibrating) {
+    if(head.canReuse)head.reuseBase();
+    else head.retryStep();
+    return;
+  }
   if (!trial && (!head.enabled || !lensMounted || !appContext.isSceneVisible('glasses'))) {
     status.set('请先打开镜片并校准头控');return;
   }
@@ -189,11 +180,10 @@ const head = new HeadControl(s => {headInfo.set(s);limitsLabel.set(head.limits);
 }, text=>{
   angleText.set(text);
   angleHeight.set(text?62:0);
-  learnLabel.set(text && head.calibrating && !head.adjusting?'取消校准':'校准头控');
-  rightLabel.set(head.adjusting==='right'?'取消右歪':'校准右歪');
-  downLabel.set(head.adjusting==='nod'?'取消点头':'校准点头');
-  trialLabel.set(text && head.turning?'重新归零':trial?'结束试用':'试头控');
-  controlLabel.set(text && head.turning?'跳过左右':'关闭头控');
+  const active=!!text && head.calibrating;
+  learnLabel.set(active?'取消校准':'校准头控');
+  trialLabel.set(active?(head.turning?'重新归零':head.canReuse?'沿用基础':'重做本步'):trial?'结束试用':'试头控');
+  controlLabel.set(active?(head.turning?'跳过左右':head.adjusting?'跳过本步':'校准提示'):'关闭头控');
   drawGlass();
 });
 const motionCheck = new MotionCheck();
@@ -228,10 +218,19 @@ function checkMotion() {
 }
 
 function setupHead() {
-  if (voiceThread || voiceBusy || submitting || learning || draft.get() || uncertain || !lensMounted ||
+  if (head.calibrating) {head.cancel();return;}
+  if (!prefsLoaded || savingPrefs || voiceThread || voiceBusy || submitting || learning || draft.get() ||
+      uncertain || newSource || transcript || countdown!==undefined || !lensMounted ||
       !appContext.isSceneVisible('glasses')) {status.set('请先打开镜片界面并结束当前操作');return;}
-  if (head.calibrating) {head.stop();feedback('已取消校准');headInfo.set('请重新校准头控');return;}
   return head.start(true);
+}
+function controlHead(){
+  if(head.calibrating) {
+    if(head.turning || head.adjusting)head.skipStep();
+    else feedback('平视 → 抬头 → 左转脸 → 右歪 → 点头');
+    return;
+  }
+  feedback('头控已关闭 · 请用波轮');return head.disable();
 }
 
 function drawElapsed() {
@@ -509,7 +508,7 @@ function setPage(offset: number) {
 function drawGlass() {
   if(angleText.get()) {
     glassBody.set(angleText.get());
-    glassPage.set(head.adjusting==='right'?'右歪校准':head.adjusting==='nod'?'点头校准':head.turning?'3 / 3':trial?'试头控':'头控校准');
+    glassPage.set(trial?'试头控':head.progress);
     return;
   }
   glassBody.set(compact && !transcript ? '' : display.get());
@@ -1135,9 +1134,9 @@ async function wheel(event: KeyEvent) {
     else if (['ok', 'enter', 'confirm', 'select', 'center', 'dpadcenter'].includes(key)) action = 2;
   }
   if (head.calibrating) {
-    if(head.adjusting){if(action===0)head.endGuide();return;}
-    if (head.turning && action===2) head.recenter();
-    else if(action===0) {head.stop();headInfo.set('请重新校准头控');feedback('已取消校准');}
+    if(action===0)head.cancel();
+    else if(action===2 && (head.turning || head.adjusting))head.retryStep();
+    else if(action===1 && head.adjusting)head.skipStep();
     return;
   }
   if (woke && (action !== 2 || transcript || draft.get().trim() || uncertain)) return;
@@ -1167,10 +1166,10 @@ function button(label: string | State<string>, width: number, action: () => void
   }).onClick(() => {
     if (motionCheck.busy) {status.set('正在检测眼镜传感器');return;}
     if (trial && label !== trialLabel && label !== tiltLabel && label !== nodLabel) {status.set('试头控中 · 请先点结束试用');return;}
-    if(head.adjusting) {
-      if(label!==(head.adjusting==='right'?rightLabel:downLabel)) {status.set('请先完成或取消校准');return;}
-    } else if (head.calibrating && label!==learnLabel && label!==controlLabel && !(head.turning && label===trialLabel)) {status.set('请先完成头控校准');return;}
-    if ((label===rightLabel || label===downLabel) && (countdown!==undefined || draft.get() || voiceThread || voiceBusy)) {
+    if (head.calibrating && label!==learnLabel && label!==controlLabel && label!==trialLabel) {
+      status.set('请先完成或取消校准');return;
+    }
+    if (label===learnLabel && (countdown!==undefined || draft.get() || voiceThread || voiceBusy)) {
       status.set('请先结束当前操作');return;
     }
     if (label !== sleepLabel) interact();
@@ -1294,23 +1293,18 @@ export class MobileScene extends UIScene {
       Row({}, [
         button(learnLabel, 96, setupHead), Space(8),
         button(trialLabel, 88, testHead), Space(8),
-        button(controlLabel, 92, () => {if(head.turning){head.skipTurn();return;}feedback('头控已关闭 · 请用波轮');return head.disable();}),
+        button(controlLabel, 92, controlHead),
       ]),
       Space(8),
       Row({}, [
         button(nodLabel,142,()=>changeGesture(true)), Space(8),
         button(tiltLabel,148,()=>changeGesture(false)),
       ]),
-      Space(8),
-      Row({}, [
-        button(rightLabel,142,()=>guideGesture('right')), Space(8),
-        button(downLabel,148,()=>guideGesture('nod')),
-      ]),
       line(limitsLabel, this.width, 28, 15, 1, true),
       line(headInfo, this.width, 42, 15, 2, true),
       line(angleText, this.width, angleHeight, 18, 2),
       Row({}, [
-        button('检测传感器',108,checkMotion), Space(8), line('0.2.8 · 不录音',145,44,14,1,true),
+        button('检测传感器',108,checkMotion), Space(8), line('0.2.9 · 不录音',145,44,14,1,true),
       ]),
       line(probeText,this.width,80,15,4,true),
       line(title, this.width, 54, 19, 2),

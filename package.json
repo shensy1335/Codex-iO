@@ -6,11 +6,12 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "test:full": "node qa/run.mjs",
     "bridge": "node bridge.mjs",
     "build:sensevoice": "sh build-sensevoice.sh sensevoice",
     "bridge:io": "node bridge.mjs --follow --port 7446 --qr --sensevoice",
     "test": "npm run check && npm run build:mac && npm run test:logic && npm run test:mac",
-    "test:logic": "node --test bridge.test.mjs continuous.test.mjs glasses-mic.test.mjs local-wss.test.mjs network.test.mjs new-chats.test.mjs one-page.test.mjs operation-store.test.mjs outbox.test.mjs questions.test.mjs request-input.test.mjs sensevoice.test.mjs task-status.test.mjs wetype-speech.test.mjs",
+    "test:logic": "node --test windows-host.test.mjs bridge.test.mjs continuous.test.mjs glasses-mic.test.mjs local-wss.test.mjs network.test.mjs new-chats.test.mjs one-page.test.mjs operation-store.test.mjs outbox.test.mjs questions.test.mjs request-input.test.mjs sensevoice.test.mjs task-status.test.mjs wetype-speech.test.mjs",
     "test:desktop": "node bridge.mjs --check-codex --sensevoice",
     "resources": "rapp resources",
     "lint": "rapp lint",

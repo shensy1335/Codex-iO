@@ -18,8 +18,8 @@ enum Service {
         guard pieces.count==4, bytes.count==4, bytes.map({String($0)}).joined(separator:".")==ip else{return false}
         return bytes[0]==10 || (bytes[0]==172 && (16...31).contains(bytes[1])) || (bytes[0]==192 && bytes[1]==168)
     }
-    static let package = "Codex-iO-Mac-0.2.31.rpk"
-    static let version = "0.2.31"
+    static let package = "Codex-iO-Mac-0.2.40.rpk"
+    static let version = "0.2.40"
     static func resource(_ name:String)->URL { Bundle.main.resourceURL!.appendingPathComponent(name) }
     struct Snapshot: Equatable {
         var installed=false,loaded=false,online=false,autostart=false,voice=false

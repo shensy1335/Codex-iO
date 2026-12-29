@@ -1,9 +1,9 @@
 {
   "package": "com.example.codexio",
-  "version": "0.2.31+42",
+  "version": "0.2.40+51",
   "name": "@string/app_name",
   "lang": "system",
-  "icon": "res/app_icon.svg",
+  "icon": "res/app_icon.png",
   "scenes": {
     "glasses": "always",
     "phone": "always"

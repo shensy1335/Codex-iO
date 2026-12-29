@@ -1,4 +1,4 @@
-"""Update the public 0.2.11/12 LaunchAgent in place after explicit consent."""
+"""Update the public 0.2.11/12/31 LaunchAgent in place after explicit consent."""
 import os
 import plistlib
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 import time
 import json
 
-FILES = ('network configure bridge sensevoice bridge-server new-chats operation-store '
+FILES = ('windows-host network configure bridge sensevoice bridge-server new-chats operation-store '
          'task-status mac-identity wetype-speech shared-codex mac-outbox '
          'question-replies request-input one-page').split()
 MODULES = [name+'.mjs' for name in FILES] + ['manifest.json']
@@ -28,8 +28,9 @@ def validate(home, source):
         raise ValueError('服务配置不匹配，已停止升级。')
     manifest = json.loads((root/'manifest.json').read_text())
     if (manifest['package'] != 'com.example.codexio' or
-            manifest['version'].split('+')[0] not in ('0.2.11','0.2.12')):
-        raise ValueError('仅支持从 0.2.11、0.2.12 通用版升级。')
+            manifest.get('networkHosts') != [] or
+            manifest.get('version') not in ('0.2.11+22','0.2.12+23','0.2.31+42')):
+        raise ValueError('仅支持从 0.2.11、0.2.12 或 0.2.31 通用版升级。')
     if not (root/'.bridge/network.json').is_file():
         raise ValueError('缺少原网卡设置。')
     for name in MODULES:
@@ -44,7 +45,7 @@ def install(source, root, plist, run, wait=time.sleep):
     domain='gui/'+str(os.getuid())
     job=domain+'/'+LABEL
     run('print',job)
-    backup=Path(tempfile.mkdtemp(prefix='before-031-',dir=root))
+    backup=Path(tempfile.mkdtemp(prefix='before-040-',dir=root))
     print('本次升级的代码备份保存在',backup)
     existing=[name for name in MODULES if (root/name).is_file()]
     for name in existing:

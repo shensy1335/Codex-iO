@@ -120,7 +120,7 @@ class Capture {
     if(!old && this.revisions.size>=48)return;
     this.revisions.set(event.segmentId,{revision:event.revision,text:event.text.slice(0,1600)});
     const line=Array.from(this.revisions.values(),x=>x.text.trim()).join('').replace(/[\s\p{C}]+/gu,' ').trim();
-    this.hooks.partial(Array.from(line).slice(-120).join(''));
+    this.hooks.partial(line.slice(-1601));
   }
   private early=new Map<string,Outcome>();
   constructor(private duration:number,private hooks:Hooks){}

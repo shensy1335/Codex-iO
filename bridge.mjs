@@ -1,3 +1,4 @@
+import {loadWindows} from './windows-host.mjs';
 import { createSenseVoice } from './sensevoice.mjs';
 import { makeListener,loadHost,isPrivate } from './network.mjs';
 import { networkInterfaces, homedir } from 'node:os';
@@ -112,7 +113,7 @@ class CodexConnection {
   }
 
   async initialize() {
-    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.31' }, capabilities: { experimentalApi: true } });
+    await this.call('initialize', { clientInfo: { name: 'codex_io', title: 'Codex iO', version: '0.2.40' }, capabilities: { experimentalApi: true } });
     this.send({ method: 'initialized' });
   }
 
@@ -182,6 +183,7 @@ async function main() {
   });
   const voice = voiceSupport();
   const options = {
+    windows:loadWindows(fileURLToPath(new URL('./.bridge/',import.meta.url))),
     shared, delivery: 'queue', onePage:true, newChats,
     outboxDir:join(dir,'outbox'),
     deviceDir:fileURLToPath(new URL('./.bridge/devices/',import.meta.url)),

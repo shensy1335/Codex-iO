@@ -290,7 +290,7 @@ class Capture {
       if (this.ready && !this.closing) return this.request({op:'speech',action:'chunk',sequence,pcm,preview:!this.finishing,voiced}).then(result=>{
         const line=(result as {partial?:unknown})?.partial;
         if(!this.closing && !this.finishing && typeof line==='string' && line.trim())
-          this.preview(Array.from(line.replace(/[\s\p{C}]+/gu,' ').trim()).slice(-120).join(''));
+          this.preview(line.replace(/[\s\p{C}]+/gu,' ').trim().slice(-1601));
       });
     }).catch(error=>this.fail(error instanceof Error && error.message.includes('1500')?
         '语音稿超过 1500 字，未发送':'传输语音失败，请检查电脑连接')).finally(()=>{this.queued--;});

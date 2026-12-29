@@ -1,3 +1,4 @@
+import {WindowsHost, labelThread} from './windows-host.mjs';
 import { openOutbox } from './mac-outbox.mjs';
 import { questionReplies } from './question-replies.mjs';
 import { withSteers, codexInput, visibleMessages, titleWithoutHint, limit } from './one-page.mjs';
@@ -43,7 +44,7 @@ export const friendlyError = (error) => {
 
 export async function createBridgeServer(codex, {
   host = '127.0.0.1', port = 0, shared = false, delivery = 'queue', onePage=false,
-  operationStore = createOperationStore(), newChats, transcribe, speechIssue, identity, deviceDir, outboxDir, manageClose=true,
+  windows, operationStore = createOperationStore(), newChats, transcribe, speechIssue, identity, deviceDir, outboxDir, manageClose=true,
 } = {}) {
   if (!['queue', 'direct'].includes(delivery)) throw new Error('不支持的投递方式');
   const certificates = identity ?? await selfsigned.generate([{ name: 'commonName', value: host }], {
@@ -286,22 +287,61 @@ export async function createBridgeServer(codex, {
       return lastSensorCheck ?? null;
     }
     if (request.op === 'speech' && transcribe) return transcribe(request, socket);
+    if (request.op === 'list' && request.recoverWindows === true) {
+      // An idle retry must not revoke access to the selected Mac thread or
+      // discard its question menu. Only a prior dual list enables this path.
+      if (!windows || !client.dual || !client.windows || request.multiHost !== true)
+        throw new Error('请先刷新双机任务列表');
+      const version = client.version;
+      const rows = await client.windows.list();
+      if (version !== client.version || !client.dual || approved.get(socket)!==client)
+        throw new Error('列表已刷新');
+      client.ids = new Set([...Array.from(client.ids).filter(id=>!id.startsWith('win:')),
+        ...rows.map(row=>row.id)]);
+      return rows;
+    }
     if (request.op === 'list') {
       const version = ++client.version;
-      const result = await codex.call('thread/list', listOptions);
+      const dual = !!windows && request.multiHost === true;
+      if (dual && !client.windows) {
+        client.windows = new WindowsHost(windows, event => {
+          if (client.dual && client.ids.has(event.threadId)) push(socket,event);
+        });
+      }
+      const [result,remote] = await Promise.all([
+        codex.call('thread/list', listOptions),
+        dual ? client.windows.list().catch(()=>[]) : [],
+      ]);
       if (client.version !== version) throw new Error('列表已刷新');
-      client.ids = new Set(result.data.map(thread => thread.id));
-      client.menus.clear();
-      return result.data.map(thread => {
+      const rows = result.data.slice(0,24).map(thread => {
         const raw=thread.name || thread.preview || '未命名会话';
         const title=limit((onePage?titleWithoutHint(raw):raw).replace(/\s+/gu,' '),90);
-        const projectLabel = newChats?.describe(thread);
-        return { id: thread.id, title, projectLabel };
+        const projectLabel = newChats?.describe?.(thread);
+        const row = { id: thread.id, title, projectLabel };
+        return dual ? {...labelThread(row,false),updatedAt:Number(thread.updatedAt)||0} : row;
       });
+      if (dual) {
+        rows.push(...remote);
+        rows.sort((a,b)=>b.updatedAt-a.updatedAt);
+      } else if (client.windows) {
+        client.windows.close();
+        client.windows=undefined;
+      }
+      client.ids = new Set(rows.map(t=>t.id));
+      client.dual=dual;
+      client.menus.clear();
+      return rows;
     }
     const threadId = request.threadId;
     if (!client.ids.has(threadId)) throw new Error('请先刷新并选择会话');
     const isConnected = () => socket.readyState === 1 && client.ids.has(threadId);
+    if (threadId.startsWith('win:')) {
+      if (!client.dual || !client.windows) throw Error('请刷新双机任务列表');
+      const result=await client.windows.route(request,isConnected);
+      const created=request.op==='create' ? result : request.op==='receipt' && result.state==='done' ? result.result : null;
+      if (created?.thread?.id && isConnected()) client.ids.add(created.thread.id);
+      return result;
+    }
     if(request.op==='answer' && delivery==='queue') {
       return questions.answer(request,isConnected,client.menus.get(threadId));
     }
@@ -326,6 +366,7 @@ export async function createBridgeServer(codex, {
       const receipt = await operationStore.lookup(operationKey(request.operationId), threadId);
       const createdId = receipt.result?.thread?.id;
       if (receipt.state === 'done' && createdId && isConnected()) client.ids.add(createdId);
+      if (client.dual && createdId) return {...receipt,result:{...receipt.result,thread:labelThread(receipt.result.thread,false)}};
       return receipt;
     }
     if (request.op === 'read') {
@@ -380,6 +421,7 @@ export async function createBridgeServer(codex, {
       // A reconnect may recover the original receipt. Authorize the new ID only
       // for the client that presented the matching operation and source thread.
       if (kind === 'create' && isConnected()) client.ids.add(result.thread.id);
+      if (kind === 'create' && client.dual) return {...result,thread:labelThread(result.thread,false)};
       return result;
     }
     if (request.op !== 'send' || (request.delivery != null && request.delivery !== 'direct')) {
@@ -409,7 +451,7 @@ export async function createBridgeServer(codex, {
     live.add(socket); socket.on('pong',()=>live.add(socket));
     const timeout = setTimeout(() => socket.close(1008, 'pairing required'), 8000);
     socket.on('error', () => socket.terminate());
-    socket.once('close', () => { clearTimeout(timeout); approved.delete(socket); });
+    socket.once('close', () => { clearTimeout(timeout); approved.get(socket)?.windows?.close(); approved.delete(socket); });
     socket.on('message', async (data, binary) => {
       if (binary) { socket.close(1003, 'text only'); return; }
       let request;
@@ -432,7 +474,7 @@ export async function createBridgeServer(codex, {
         }
         approved.set(socket, { version: 0, ids: new Set(), menus:new Map(), device:issued || (accepted?key:undefined) });
         push(socket, { id: request.id, result: {
-          device:issued,...(outbox?{macOutbox:true}:{}),
+          device:issued,...(outbox?{macOutbox:true}:{}),...(windows?{multiHost:true,winRecovery:true}:{}),
           questionMenu:delivery==='queue', summaryToggle:onePage && delivery==='queue', shared, delivery, onePage: onePage && delivery==='queue', steerAvailable: delivery === 'queue', createAvailable: Boolean(newChats), desktopSpeech: Boolean(transcribe), speechIssue,
         } });
         return;
@@ -453,6 +495,7 @@ export async function createBridgeServer(codex, {
   };
   async function close() {
     clearInterval(heartbeat);
+    for (const client of approved.values()) client.windows?.close();
     await outbox?.close();
     for (const socket of sockets.clients) socket.terminate();
     if (server.listening) await new Promise(resolve => server.close(resolve));

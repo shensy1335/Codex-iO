@@ -107,7 +107,7 @@ struct Guide:View {
             ForEach(Array([
                 ("1   安装小程序","手机和 Mac 接入同一私网。在「安装小程序」中生成下载码，用手机相机扫码。在雷鸟 AI 的 DevTool 中导入下载的 RPK。"),
                 ("2   配对 Mac","在「手机配对」中显示配对码，用小程序里的「扫码配对」扫描并确认。配对后可查看和提交任务，请勿转发此码。"),
-                ("3   日常使用","用「试头控」检查动作方向。语音稿倒计时结束会自动发送，左转拨轮取消。关闭点头确认后，倒计时仍有效。"),
+                ("3   日常使用","首次录音先看音频去向，再按拨轮开始。核对语音稿，按拨轮或点头发送，左转取消。点头确认可在手机上关闭。"),
                 ("4   后台运行","关闭控制台不会停止桥接。开启登录自启后，Mac 登录时会自动运行桥接。手动睡眠期间无法连接。")
             ].enumerated()),id:\.offset){ pair in
                 VStack(alignment:.leading,spacing:5){
@@ -196,7 +196,7 @@ struct Console:View {
                 Image(systemName:"lock.shield")
                 Text(s.problem.isEmpty ? (model.code != nil && pair ? "配对码允许访问 Mac 上的任务，请勿分享。" : "仅限私网连接 · 关闭窗口后桥接继续运行") : s.problem)
                 Spacer()
-                Text("Mac 控制台  1.1").monospacedDigit()
+                Text("Mac 控制台  1.3").monospacedDigit()
             }.font(.system(size:12)).foregroundStyle(Color.subdued).padding(.horizontal,3)
         }.padding(.horizontal,26).padding(.top,37).padding(.bottom,20)
         .frame(width:814,height:580).foregroundStyle(Color.ink).background(Color.canvas.ignoresSafeArea())

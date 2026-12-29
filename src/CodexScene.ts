@@ -1,10 +1,11 @@
+import { lensCopy, lensSensitive, privacyNote, restrictedReading } from './LensPrivacy';
 import { fixed as bodyModes, cleanReading, fitReading, type ReadingPage } from './Reading';
 import { QuestionPages, type ChoicePrompt } from './QuestionMenu';
 import {knownMac,LocalWss} from './LocalWss';
 import { privateEndpoint, grantError } from './PairEndpoint';
 import { MotionCheck, rawLabel, explain, type Step } from './MotionCheck';
 import {
-  appContext, Button, crypto, clipboard, Color, Column, Dimension, IMUEvent, KeyEvent, Row, scanner, Scroll, scrollController, Tab, tabController,
+  appContext, Button, crypto, clipboard, Color, Column, Dialog, Dimension, IMUEvent, KeyEvent, Row, scanner, Scroll, scrollController, Tab, tabController,
   Space, Stack, state, storage, Text, TextField, textFieldController, timers, UIScene,
   WebSocket, webSocketTrust, type InputEvent, type Size, type State, type TextFieldController,
   type TextFocusChangeData, type UI,
@@ -15,9 +16,9 @@ import { HeadControl, type Direction } from './HeadControl';
 import { checkSpeech, explanation, startSpeech, finishSpeech, cancelSpeech, capabilityText } from './HostSpeech';
 
 
-type Thread = { id: string; title: string; projectLabel?: string };
+type Thread = { id: string; title: string; projectLabel?: string; updatedAt?:number };
 type OutboxEntry={operationId:string;state:string;at:number};
-type Mode = { summaryToggle?:boolean; shared?:boolean; macOutbox?:boolean; desktopSpeech?:boolean; speechIssue?:string; questionMenu?:boolean; steerAvailable?: boolean; delivery?: 'direct' | 'queue'; createAvailable?: boolean; };
+type Mode = { multiHost?:boolean; winRecovery?:boolean; summaryToggle?:boolean; shared?:boolean; macOutbox?:boolean; desktopSpeech?:boolean; speechIssue?:string; questionMenu?:boolean; steerAvailable?: boolean; delivery?: 'direct' | 'queue'; createAvailable?: boolean; };
 type Operation = { op: 'send' | 'create' | 'steer'; threadId: string; text: string; operationId: string; before?: string | null; at: number };
 type Result = { mac?:OutboxEntry; steered?: boolean; thread?: Thread; turnId?: string; queued?: boolean; queuedSubmissionId?: string };
 type TurnTime = { elapsedMs?: number; finishedAt?: string };
@@ -39,9 +40,10 @@ const pairing = state('');
 const draft = state('');
 const title = state('Codex iO');
 const lensTitle=state('Codex iO');
-function setHeading(text:string,literal=false){
+function setHeading(text:string,literal=false,restricted=false){
   render(title,text);
-  render(lensTitle,literal?text:cleanReading(text));
+  const clean=literal?text:cleanReading(text);
+  render(lensTitle,restricted||restrictedReading(text,clean)?privacyNote:clean);
 }
 const status = state('请扫描电脑上的 Codex 配对码');
 const lensNote = state('试头控只预览动作，不录音、不发送。');
@@ -57,7 +59,19 @@ const display = state('请在手机上配对电脑');
 const pageLabel = state('');
 const recordLabel = state('说话');
 const taskLabel = state('Mac 未连接');
+const lensTaskLabel=state('Mac 未连接');
 const position = state('');
+const taskHost = state('');
+const phoneTaskWidth = state(336 - 58);
+const phoneTaskSize = state(32);
+function fitPhoneTask(){
+  const text=taskLabel.get();
+  render(lensTaskLabel,lensCopy(text));
+  const timed=/\d{2}:\d{2}/.test(text);
+  // Reserve space for the computer even on narrow split-screen views.
+  const units=Array.from(text).reduce((n,c)=>n+(c.charCodeAt(0)>127?1:0.6),0);
+  render(phoneTaskSize,Math.min(timed?24:32,Math.floor(phoneTaskWidth.get()/Math.max(1,units))));
+}
 const permission = state('请先配对电脑');
 const speechInfo = state('');
 let mode: Mode = {};
@@ -93,6 +107,7 @@ const fontKey='lensBodyPx.v1';
 let loadingSize:Promise<void>|undefined;
 let saveSize=Promise.resolve();
 let shown:string[]=[];
+let restrictedEntries:boolean[]=[];
 let anchors:{entry:number;offset:number}[]=[];
 let overviewRows:string[]|undefined;
 function setBodySize(size:number){
@@ -134,6 +149,67 @@ let uncertain = false;
 let blockedHint = '';
 let wheelKeys: string[] = [];
 const wheelInfo=state('最近拨轮操作 · 暂无');
+const wheelStepKey='wheelSteps.v1';
+const stepOptions=[1,2,3,4];
+const jumpOptions=[1,2,3,5];
+const quickIntervalMs=300;
+const stepColors=stepOptions.map(()=>state(0x203438));
+const jumpColors=jumpOptions.map(n=>state(n===3?0x087661:0x203438));
+const stepNote=state('慢拨逐个切换，同向快拨从第二格起每次跳 3 个。');
+let wheelSteps=1;
+let wheelJump=3;
+let wheelProgress=0;
+let lastTaskTurn:{direction:number;at:number}|undefined;
+let lastRotation:{direction:number;at:number;count:number}|undefined;
+function resetTaskDial(){
+  wheelProgress=0;
+  lastTaskTurn=undefined;
+}
+function clearRotation(){
+  lastRotation=undefined;
+  resetTaskDial();
+}
+// Keep old numeric settings as fixed steps. A jump choice always starts
+// from a single step, so the two controls never multiply or cancel out.
+function applyWheelSteps(steps:number,jump=1){
+  clearRotation();
+  wheelSteps=steps;
+  wheelJump=jump;
+  stepColors.forEach((color,i)=>render(color,jump===1 && stepOptions[i]===steps?0x087661:0x203438));
+  jumpColors.forEach((color,i)=>render(color,jumpOptions[i]===jump?0x087661:0x203438));
+  render(stepNote,jump>1?'慢拨逐个切换，同向快拨从第二格起每次跳 '+jump+' 个。':
+    steps===1?'每格切换一个任务，不加速。':'同向拨 '+steps+' 格切换任务。停顿超过 2 秒重新计数。');
+}
+function chooseWheelSteps(steps:number,jump=1){
+  settingWrites=settingWrites.then(async()=>{
+    await loadVoiceSettings();
+    applyWheelSteps(steps,jump);
+    await storage.set(wheelStepKey,jump>1?{jump}:steps);
+  }).catch(()=>render(stepNote,'拨轮设置保存失败 · 本次有效'));
+}
+// A step is one non-repeated direction event. The host does not report angles.
+function observeWheel(action:number){
+  if(action!==0 && action!==1){
+    clearRotation();
+    render(wheelInfo,'最近拨轮操作 · '+(action===2?'按下':'未识别'));
+    return;
+  }
+  const now=Date.now();
+  const previous=lastRotation;
+  const same=previous && action===previous.direction && now>=previous.at && now-previous.at<=2000;
+  if(!same)resetTaskDial();
+  const count=same?previous.count+1:1;
+  lastRotation={direction:action,at:now,count};
+  render(wheelInfo,'最近拨轮操作 · '+(action===0?'左转':'右转')+' · 连续 '+count+' 格');
+}
+async function wheelSelect(action:number){
+  // A draft or an unknown receipt must never acquire a pending scroll.
+  if(!draft.get().trim() && !uncertain){
+    wheelProgress++;
+    if(wheelProgress<wheelSteps)return;
+  }
+  await select(action===0?-1:1,true);
+}
 let learning: string[] | undefined;
 let socket: WebSocket | LocalWss | undefined;
 let connecting = false;
@@ -151,6 +227,9 @@ let draftThread: string | undefined;
 // missing an ID, which must never fall through to a new queued message.
 let draftTurn: string | null | undefined;
 
+// Routing is determined by the bridge ID, never by a user-editable title.
+function isWindows(id?:string){return !!id?.startsWith('win:');}
+function destination(id=threads[selection]?.id){return isWindows(id)?'Win':'Mac';}
 function macDelivery(){
   return !!mode.macOutbox && mode.delivery==='queue' && !newSource;
 }
@@ -168,7 +247,7 @@ function deliveryState(thread:string,entry:OutboxEntry,explicit=false){
   if(!explicit && !prior && !waiting)return;
   const detail=state==='steered'?'发送成功 · 已插话':state==='delivered'?'发送成功 · 已进入会话':
     state==='expired'?'发送失败 · 已过期':state==='unknown'?'结果待核对 · 请勿重发':
-    state==='queued'?'现在正在排队':state==='writing'?'Mac 正在投递':'Mac 已缓存 · 现在正在排队';
+    state==='queued'?'现在正在排队':state==='writing'?destination(thread)+' 正在投递':destination(thread)+' 已缓存 · 现在正在排队';
   deliveryPopup(detail);
   if(thread===threads[selection]?.id && !voiceThread && !picker && !transcript && !submitting)feedback(detail);
 }
@@ -192,7 +271,7 @@ function busyHint(){
   if(taskCode==='input' && macDelivery())return '等待回答 · 语音确认后存入待发箱';
   if(taskCode==='approval' || taskCode==='input')return labels[taskCode]+' · 说话先存草稿';
   if(!running())return '';
-  if(macDelivery() && (unavailable() || !latestTurn || inOutbox(threads[selection]?.id)))return '将排队 · Mac 缓存 · 按下说话';
+  if(macDelivery() && (unavailable() || !latestTurn || inOutbox(threads[selection]?.id)))return '将排队 · '+destination()+' 缓存 · 按下说话';
   if(!latestTurn || !mode.steerAvailable)return '暂不能插话 · 说话先存草稿';
   if(!unavailable())return '可直接插话 · 按下说话';
   return queueAvailable && !queuePending && !sent.has(threads[selection]?.id)
@@ -209,7 +288,7 @@ function deliveryIssue() {
   if(newSource || mode.delivery!=='queue')return '';
   if(macDelivery()){
     if(canFollowUp())return followHint;
-    if(taskCode==='input'||taskCode==='approval')return labels[taskCode]+' · 按下存入 Mac 待发箱';
+    if(taskCode==='input'||taskCode==='approval')return labels[taskCode]+' · 按下存入 '+destination()+' 待发箱';
     if(draftTurn && draftTurn!==latestTurn)return '轮次已变 · 按下存入原会话待发箱';
     if(['failed','interrupted'].includes(taskCode) && draftTurn)return '本轮已停止 · 按下发新消息';
     return '';
@@ -227,7 +306,9 @@ function deliveryIssue() {
 }
 function updatePermission() {
   if(mode.delivery!=='queue'||newSource)return;
-  render(permission,busyHint() || '发送至当前任务 · 沿用原会话权限');
+  const note=mode.multiHost && !threads.some(t=>isWindows(t.id))
+    ?'Win 暂无任务 · 自动重试中':'发送至当前任务 · 沿用原会话权限';
+  render(permission,busyHint() || note);
 }
 let voiceBusy = false;
 
@@ -302,7 +383,7 @@ async function changeGesture(nod:boolean) {
   try {
     await storage.set(prefsKey,{nod:nodEnabled,reverse:reverseTilt});
     if(transcript && !picker && !uncertain)feedback(confirmHint());
-    else if(reviewOwner===undefined)lensFeedback(nod?(nodEnabled?'点头确认已开 · 轻点头再回正':'点头确认已关 · 按下拨轮确认') :
+    else if(!reviewing)lensFeedback(nod?(nodEnabled?'点头确认已开 · 轻点头再回正':'点头确认已关 · 按下拨轮确认') :
       (reverseTilt?'歪头方向已反向':'已恢复默认歪头方向'));
   } catch {lensStatus('设置只在本次生效 · 本地保存失败');}
   finally {savingPrefs=false;}
@@ -312,7 +393,7 @@ const zeroLabel = state('重新归零');
 function canZero() {
   return foreground() && !!lensOpacity.get() && head.enabled &&
     !head.calibrating && !motionCheck.busy && !trial && !learning && !submitting &&
-    !voiceThread && !voiceBusy && !draft.get() && !uncertain && !newSource && reviewOwner===undefined;
+    !voiceThread && !voiceBusy && !draft.get() && !uncertain && !newSource && !reviewing;
 }
 function zeroHead() {
   if(head.zeroing){head.cancelZero();return;}
@@ -369,8 +450,7 @@ const headInfo = state('首次使用请校准头控');
 let nodGuardUntil=0;
 let silenceNod=false;
 function canNod(){return head.enabled && nodEnabled && !trial && !head.calibrating && !head.zeroing;}
-// The same visible draft is actionable with either control. This is
-// independent of the optional auto-send clock. A changed target always
+// The same visible draft is actionable with either control. A changed target
 // requires a fresh complete nod, never the return half of an old gesture.
 let nodTarget:{channel:typeof socket;thread:string;text:string;turn:typeof latestTurn;route:string}|undefined;
 function actionableDraft(){
@@ -401,7 +481,8 @@ async function confirmLensDraft(){
   await submit();
 }
 const head = new HeadControl(s => {headInfo.set(s);refreshAngles();updateHeadButton();}, s => {lensFeedback(s);armSleep();}, action => {
-  if (!foreground() || learning || submitting || connecting || uncertain) return;
+  if (!foreground() || learning || submitting || connecting || uncertain || removeOpen.get() || changingPair) return;
+  if(action==='left' && micPrompt){cancelMicPrompt();feedback('已取消 · 未录音');return;}
   if(!lensOpacity.get()){
     if(action==='up' && !voiceThread && !voiceBusy && !motionCheck.busy)toggleSleep();
     return;
@@ -423,8 +504,8 @@ const head = new HeadControl(s => {headInfo.set(s);refreshAngles();updateHeadBut
     return;
   }
   if(action==='previous' || action==='next') {
-    if(!lensOpacity.get() || voiceThread || voiceBusy || transcript || reviewOwner!==undefined ||
-       newSource || draft.get().trim() || !threads.length || taskCode==='syncing' ||
+    if(!lensOpacity.get() || voiceThread || voiceBusy || transcript || reviewing ||
+       draft.get().trim() || !threads.length || taskCode==='syncing' ||
        !socket || socket.readyState!==WebSocket.OPEN)return;
     interact();
     void select(action==='previous'?-1:1).catch(report);
@@ -443,7 +524,7 @@ const head = new HeadControl(s => {headInfo.set(s);refreshAngles();updateHeadBut
   } else if (action === 'right' && !voiceBusy && !voiceThread && !transcript && !draft.get().trim() &&
       threads[selection] && socket?.readyState === WebSocket.OPEN) {
     interact();
-    void voice().catch(report);
+    void voice(false).catch(report);
   } else if(action==='nod' && nodTarget && !syncDraftNod() && nodTarget){
     nodGuardUntil=Date.now()+650;
     interact();
@@ -454,7 +535,7 @@ const head = new HeadControl(s => {headInfo.set(s);refreshAngles();updateHeadBut
   if(!text && !head.zeroing && head.enabled && !head.calibrating && !trial){
     if(!picker && latestPrompt)presentQuestion(latestPrompt);
     if(picker){drawQuestion();}
-    else if(syncDraftNod() && !reviewOwner)feedback(confirmHint());
+    else if(syncDraftNod())feedback(confirmHint());
   }
   render(zeroLabel,head.zeroing?'取消归零':'重新归零');
   render(angleText,text);
@@ -499,7 +580,7 @@ function checkMotion() {
 async function setupHead() {
   if (head.calibrating) {head.cancel();return;}
   if (!prefsLoaded || savingPrefs || voiceThread || voiceBusy || submitting || learning || draft.get() ||
-      uncertain || newSource || transcript || reviewOwner!==undefined || !lensMounted ||
+      uncertain || newSource || transcript || reviewing || !lensMounted ||
       !appContext.isSceneVisible('glasses')) {lensStatus('请先打开镜片界面并结束当前操作');return;}
   await head.start(true);
 }
@@ -510,7 +591,7 @@ async function controlHead(){
     return;
   }
   if(changingHead)return;
-  if(voiceThread||voiceBusy||reviewOwner!==undefined||learning||submitting){
+  if(voiceThread||voiceBusy||reviewing||learning||submitting){
     lensStatus('请先结束当前操作');return;
   }
   changingHead=true;
@@ -534,10 +615,10 @@ function drawElapsed() {
   const seconds = Math.floor((elapsedBase + Math.max(0, Date.now() - sampledAt)) / 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
   render(taskLabel,'运行中 ' + pad(Math.floor(seconds / 3600)) + ':' + pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60));
+  fitPhoneTask();
 }
 
 function showTask(label: string, time?: TurnTime) {
-  render(phoneTaskSize,(label==='运行中'&&time?.elapsedMs!==undefined)||time?.finishedAt?24:32);
   if (label === '运行中' && typeof time?.elapsedMs === 'number' && Number.isFinite(time.elapsedMs) && time.elapsedMs >= 0) {
     elapsedBase = time.elapsedMs;
     sampledAt = Date.now();
@@ -548,6 +629,7 @@ function showTask(label: string, time?: TurnTime) {
     elapsedTimer=undefined;
     elapsedBase=undefined;
     render(taskLabel,label === '已完成' && time?.finishedAt ? label + ' ' + time.finishedAt : label);
+    fitPhoneTask();
   }
 }
 
@@ -555,16 +637,21 @@ function showTask(label: string, time?: TurnTime) {
 // unhide a sleeping conversation, reset the sleep timer or take input focus.
 const bannerText=state('');
 const sendNotice=state('');
+const lensSendNotice=state('');
+function setDeliveryNotice(text:string,privateTitle=false){
+  render(sendNotice,text);
+  render(lensSendNotice,privateTitle?'发送成功 · '+privacyNote:lensCopy(text));
+}
 const sendHeight=state(0);
 let deliveryTicket:ReturnType<typeof timers.setTimeout>|undefined;
-function deliveryPopup(text:string){
+function deliveryPopup(text:string,privateTitle=false){
   timers.clearTimeout(deliveryTicket);
-  render(sendNotice,text);
+  setDeliveryNotice(text,privateTitle);
   render(sendHeight,40);
   const ticket=timers.setTimeout(()=>{
     if(deliveryTicket!==ticket)return;
     deliveryTicket=undefined;
-    render(sendNotice,'');render(sendHeight,0);
+    setDeliveryNotice('');render(sendHeight,0);
     if(bannerTimer===undefined)render(headerOpacity,1);
     showNextBanner();
   },4000);
@@ -579,7 +666,7 @@ function sentReceipt(thread:Thread,history:History){
     (!history.recentTurns && history.latestClientTurnId===op.operationId);
   if(!matched)return;
   sent.delete(thread.id);
-  deliveryPopup('发送成功 · '+Array.from(cleanReading(thread.title||'已进入会话')).slice(0,12).join(''));
+  deliveryPopup('发送成功 · '+Array.from(cleanReading(thread.title||'已进入会话')).slice(0,12).join(''),lensSensitive(thread.title));
 }
 
 const headerOpacity=state(1);
@@ -626,7 +713,7 @@ function toggleBanner(){
 function showNextBanner(){
   if(!lensOpacity.get() || deliveryTicket!==undefined || !bannerEnabled || !notices.length || bannerTimer!==undefined || !foreground() ||
      picker || voiceThread || voiceBusy || transcript || draft.get().trim() ||
-     reviewOwner || submitting || uncertain || newSource || learning || trial ||
+     reviewing || submitting || uncertain || newSource || learning || trial ||
      head.calibrating || head.zeroing || motionCheck.busy)return;
   while(notices.length && Date.now()-notices[0].at>120000)notices.shift();
   const notice=notices.shift();
@@ -654,7 +741,7 @@ function observeTurn(thread:Thread,h:History){
   if(turn && displayed.has(key))return;
   if(turn)displayed.add(key);
   if(displayed.size>96)displayed.delete([...displayed][0]);
-  const chars=Array.from(cleanReading(thread.title).replace(/[\s\p{C}]+/gu,' ').trim()||'未命名任务');
+  const chars=Array.from(cleanReading(lensCopy(thread.title)).replace(/[\s\p{C}]+/gu,' ').trim()||'未命名任务');
   const title='完成：'+chars.slice(0,16).join('')+(chars.length>16?'…':'');
   if(notices.length>=24)notices.shift();
   notices.push({title,at:Date.now()});
@@ -687,16 +774,18 @@ function pollOther(){
 function armSleep() {
   timers.clearInterval(idleTimer);
   idleTimer = undefined;
-  if (!lensMounted || !idleSeconds || lensOpacity.get() === 0 || reviewTimer!==undefined) return;
+  if (!lensMounted || !idleSeconds || lensOpacity.get() === 0) return;
   idleTimer = timers.setInterval(sleepLens, idleSeconds * 1000);
 }
 
 function sleepLens() {
+  cancelMicPrompt();
   if(picker)return;
   if (voiceThread || voiceBusy || learning || head.calibrating || head.zeroing || motionCheck.busy || submitting || connecting) return;
   holdDraft();
   timers.clearInterval(idleTimer);
   idleTimer = undefined;
+  clearRotation();
   lensOpacity.set(0);
   hideBanner();
   syncDraftNod();
@@ -733,15 +822,22 @@ function feedback(message: string) {
     }
   }
   render(status,message);
-  render(hint,message);
+  render(hint,lensCopy(message));
 }
 
 function report(error: unknown) {
   feedback(error instanceof Error ? error.message : String(error));
 }
 
+function setTaskHeader(id?:string, numbered=true) {
+  wheelProgress=0;
+  // Use the same ID that routes the draft, even when its computer drops out.
+  render(taskHost, id ? (isWindows(id) ? 'WIN' : 'Mac') : '');
+  render(position, id && numbered ? taskPosition() : '');
+}
+
 function taskPosition() {
-  return '任务 ' + String(selection + 1).padStart(2, '0') + ' / ' + String(threads.length).padStart(2, '0');
+  return '任务 ' + String(newSource ? 0 : selection + 1).padStart(2, '0') + ' / ' + String(threads.length).padStart(2, '0');
 }
 
 function trackDraft() {
@@ -753,85 +849,37 @@ function trackDraft() {
       render(hint,compact ? '' : defaultHint);
     }
   } else if (!draftThread) {
-    draftThread = threads[selection]?.id;
+    draftThread = threads[selection]?.id ?? lostId;
     draftTurn = captureTurn();
   }
   recordButton();
   syncDraftNod();
 }
 
-// A timer belongs to one visible voice draft. A paused timer never catches up.
-let reviewTimer: ReturnType<typeof timers.setInterval>|undefined;
-let reviewOwner: (()=>void)|undefined;
+// The store edition never schedules submission. A draft can only be
+// dispatched by a phone action, a dial press or a fresh enabled nod.
+let reviewing=false;
 function stopReview(){
-  reviewOwner=undefined;
+  reviewing=false;
   nodTarget=undefined;
   if(!picker && !silenceNod)head.review(false);
-  if(reviewTimer!==undefined){
-    timers.clearInterval(reviewTimer);
-    reviewTimer=undefined;
-    armSleep();
-  }
 }
 function holdDraft(){
-  if(!reviewOwner)return;
+  if(!reviewing)return;
   stopReview();
-  feedback('已暂停发送 · 按下确认或左转取消');
+  feedback('草稿已保留 · 请确认或左转取消');
 }
 function reviewQueue(){
   return macDelivery()?!!(inOutbox(threads[selection]?.id) || queuePending ||
     (running() && (!draftTurn || unavailable() || draftTurn!==latestTurn))):!!fallback();
 }
-function reviewDraft(complete=true){
+function reviewDraft(){
   stopReview();
   const issue=deliveryIssue();
   if(issue){feedback(issue);if(fallback())deliveryPopup('队列暂不可用 · 草稿已保留');return;}
   if(!foreground() || !lensOpacity.get() || !transcript)return;
-  const text=transcript,thread=draftThread,source=newSource,channel=socket,turn=draftTurn;
-  const queueReview=reviewQueue();
-  const automatic=complete && reviewSettingsReady && autoReview && !source && !voiceThread;
-  const seconds=Math.min(25,4+Math.ceil(Array.from(text).length/5));
-  const start=Date.now(), initialTurn=latestTurn;
-  let last=start,autoPage=0;
-  const tick=()=>{
-    if(reviewOwner!==confirm)return;
-    const now=Date.now();
-    if(!foreground() || !lensOpacity.get() || channel!==socket || !channel ||
-       channel.readyState!==WebSocket.OPEN || !thread || thread!==threads[selection]?.id ||
-       thread!==draftThread || newSource!==source || draft.get()!==text || transcript!==text ||
-       turn!==draftTurn || (!source && latestTurn!==initialTurn) || picker || trial ||
-       uncertain || learning || submitting || voiceThread || voiceBusy ||
-       (!source && ['approval','input','syncError','syncing','offline','unknown'].includes(taskCode)) ||
-       (automatic && (now<last || now-last>2600))){
-      holdDraft();return;
-    }
-    const problem=deliveryIssue();
-    if(problem){stopReview();feedback(problem);return;}
-    if(queueReview!==reviewQueue()){reviewDraft(complete);return;}
-    last=now;
-    const left=Math.max(0,seconds-Math.floor((now-start)/1000));
-    if(automatic && left===0){
-      stopReview();
-      void submit().catch(report);
-      return;
-    }
-    if(!automatic){feedback(confirmHint());return;}
-    if(pages.length>1 && page===autoPage){
-      const next=Math.floor((seconds-left)*pages.length/seconds);
-      if(next>page){setPage(next-page);autoPage=next;}
-    }
-    const verb=queueReview?'排队':turn!==undefined?'插话':'发送';
-    const action=head.enabled && nodEnabled?' · 点头/按下发':' · 按下立即发';
-    feedback(queueReview?'将排队 · '+left+' 秒 · '+(canNod()?'点头/按下立即排队':'按下立即排队')+' · 左转取消':left+' 秒后'+verb+action+' · 左转取消');
-  };
-  const confirm=tick;
-  reviewOwner=confirm;
-  syncDraftNod();
-  if(automatic){
-    reviewTimer=timers.setInterval(tick,1000);
-    armSleep();
-  }
-  tick();
+  reviewing=true;
+  feedback(confirmHint());
 }
 
 function confirmHint() {
@@ -886,7 +934,7 @@ async function loadSpeech(channel:WebSocket|LocalWss){
   if(channel!==audioPeer || !audioCertificate || mode.delivery!=='queue' || draft.get() || unconfirmed)return;
   await saveChain;
   const old=await storage.get<SavedVoice>(savedKey).catch(()=>undefined);
-  if(channel!==socket || draft.get() || !old || old.certificate!==audioCertificate)return;
+  if(changingPair || channel!==socket || draft.get() || !old || old.certificate!==audioCertificate)return;
   if(typeof old.text!=='string' || !old.text.trim() || old.text.length>1500 ||
      typeof old.thread!=='string' || !old.thread || typeof old.turn!=='string' ||
      !Number.isFinite(old.at) || Date.now()-old.at>86400000 || old.at>Date.now()+60000){
@@ -911,6 +959,16 @@ function persist(device?:Connection) {
   return action;
 }
 async function restoreMac(manual=false) {
+  if(manual && socket && !changingPair && !connecting){
+    if(poll!==undefined && socket.readyState===WebSocket.OPEN){
+      render(status,'Mac 已连接');
+      return;
+    }
+    // An OS socket can stay in CONNECTING or CLOSING after network loss.
+    // Retire it locally even if the host never delivers its close event.
+    endConnection?.();
+    if(remembered){resumeConnection();return;}
+  }
   if(socket || connecting || changingPair)return;
   if(!manual && booted)return;
   booted=true;
@@ -941,6 +999,45 @@ async function restoreMac(manual=false) {
   } catch {if(version===connectionVersion)macState.set('读取或连接失败 · 可重新扫码');}
   finally {if(version===connectionVersion)connecting=false;}
 }
+// Phone confirmation is tied to the exact connection and draft shown on opening.
+const removeOpen=state(false),removeTitle=state(''),removeNote=state('');
+type Removal={kind:'draft'|'device';version:number;channel:typeof socket;peer:typeof remembered;text:string;thread?:string;op?:Operation;source?:string};
+let removal:Removal|undefined;
+function closeRemoval(){
+  removal=undefined;
+  removeOpen.set(false);
+}
+function askRemoval(kind:Removal['kind']){
+  if(submitting||changingPair||connecting||voiceBusy||voiceThread||learning||picker){
+    feedback('请先结束当前操作');return;
+  }
+  if(kind==='draft' && !draft.get() && !newSource && !uncertain){render(status,'没有可清空的草稿');return;}
+  cancelMicPrompt();
+  removal={kind,version:connectionVersion,channel:socket,peer:remembered,text:draft.get(),
+    thread:draftThread,op:unconfirmed,source:newSource};
+  removeTitle.set(kind==='device'?'忘记这台 Mac？':'清空当前草稿？');
+  removeNote.set(kind==='device'?'将移除本机配对和草稿，重新连接需扫码。已送达电脑的消息仍会保留。':
+    '清空后无法恢复。已提交或正在排队的消息不会被撤回。');
+  removeOpen.set(true);
+}
+function approveRemoval(){
+  const r=removal;
+  if(!r||!removeOpen.get())return;
+  closeRemoval();
+  if(r.version!==connectionVersion || r.channel!==socket || r.peer!==remembered ||
+     r.text!==draft.get() || r.thread!==draftThread || r.op!==unconfirmed || r.source!==newSource ||
+     submitting || changingPair || connecting || voiceBusy || voiceThread || learning || picker){
+    render(status,'内容或连接已变化，未删除，请重新确认');return;
+  }
+  if(r.kind==='draft')discardDraft();
+  else void forgetMac().catch(report);
+}
+async function revokeWithin(action:Promise<boolean>) {
+  let timer:ReturnType<typeof timers.setTimeout>|undefined;
+  const deadline=new Promise<boolean>(resolve=>{timer=timers.setTimeout(()=>resolve(false),3000);});
+  try {return await Promise.race([action.catch(()=>false),deadline]);}
+  finally {timers.clearTimeout(timer);}
+}
 async function forgetMac() {
   if(changingPair || submitting || voiceThread || voiceBusy){render(status,'请先结束当前操作');return;}
   changingPair=true;
@@ -949,16 +1046,34 @@ async function forgetMac() {
   connecting=false;
   lostId=undefined;
   pairing.set('');
+  sessionGrant=undefined;
+  cancelMicPrompt();macAudioNotice='';
+  // Queue local deletion before waiting for a remote receipt or host grant.
+  // A late response must never write into a subsequent pairing.
+  const local=Promise.all([
+    persist(),
+    saveChain.then(()=>storage.remove(savedKey)),
+    noticeWrites.then(()=>storage.remove('macAudioNotice.v1')),
+  ]).then(()=>true,()=>false);
+  const remote=revoke ? revokeWithin(request<{ok?:boolean}>({op:'forgetDevice'}).then(x=>x?.ok===true)) : Promise.resolve(false);
+  const clearLocal=()=>{
+    draft.set('');transcript='';newSource=undefined;draftThread=undefined;draftTurn=undefined;
+    unconfirmed=undefined;uncertain=false;blockedHint='';stopReview();syncDraftNod();
+    sent.clear();deferred.clear();lastState.clear();skipped.clear();rejectedTurn=undefined;
+    hasVoiceCopy=false;
+    timers.clearTimeout(deliveryTicket);deliveryTicket=undefined;setDeliveryNotice('');render(sendHeight,0);
+  };
+  clearLocal();
+  macState.set('正在删除本机记录并撤销授权');
   try {
-    if(revoke)await request({op:'forgetDevice'}).catch(()=>undefined);
-    socket?.close();
-    await persist();
-    await forgetSpeech(true);
-    sessionGrant=undefined;
-    try {await webSocketTrust.revoke();}catch{/* no remaining host grant */}
-    macState.set('已忘记这台 Mac · 下次需要扫码');
-  } catch {macState.set('本机记录删除失败 · 请重试');}
-  finally {changingPair=false;}
+    const revoked=await remote;
+    endConnection?.();clearLocal();
+    const trust=await revokeWithin(Promise.resolve().then(()=>webSocketTrust.revoke()).then(()=>true));
+    const note=((await local)?'本机已忘记':'本机删除失败，请重试')+
+      (revoked?' · Mac 已撤销授权':' · Mac 撤销未确认，请在电脑核对')+
+      (trust?'':' · 请在雷鸟 AI 核对连接授权');
+    macState.set(note);render(status,note);
+  } finally {changingPair=false;}
 }
 
 let reconnect: ReturnType<typeof timers.setTimeout> | undefined;
@@ -966,6 +1081,22 @@ let retryNumber = 0;
 let lostId: string | undefined;
 let remembered: Connection | undefined;
 let connectionVersion=0;
+let endConnection:(()=>void)|undefined;
+let handshakeDue=0;
+const handshakeMs=12000;
+function resumeConnection(){
+  if(socket && handshakeDue && Date.now()>=handshakeDue)endConnection?.();
+  if(socket || connecting || changingPair || !remembered || reconnect===undefined)return;
+  timers.clearTimeout(reconnect);
+  reconnect=undefined;
+  retrySaved(remembered,connectionVersion);
+}
+function retrySaved(saved:Connection,version:number){
+  if(socket || connecting || version!==connectionVersion)return;
+  void authorizeMac(saved,version).then(()=>{
+    if(!socket&&!connecting&&version===connectionVersion)openConnection(saved);
+  }).catch(()=>{if(version===connectionVersion){cancelRetry();render(status,'证书授权未完成，请重扫 Mac 配对码');}});
+}
 function cancelRetry() {
   ++connectionVersion;
   timers.clearTimeout(reconnect);
@@ -981,18 +1112,15 @@ function retry() {
   render(status,'连接中断 · '+pause/1000+' 秒后重连 Mac');
   reconnect=timers.setTimeout(()=>{
     reconnect=undefined;
-    if(socket||connecting||version!==connectionVersion)return;
-    void authorizeMac(saved,version).then(()=>{
-      if(!socket&&!connecting&&version===connectionVersion)openConnection(saved);
-    }).catch(()=>{if(version===connectionVersion){cancelRetry();render(status,'证书授权未完成，请重扫 Mac 配对码');}});
+    retrySaved(saved,version);
   },pause);
 }
 function disconnect() {
   macState.set(remembered?.device?'已断开 · 已保存 Mac，点重连恢复':'已断开 · 可扫码配对');
   connecting=false;
   cancelRetry();
-  lostId=undefined;
-  socket?.close();
+  if(!mode.multiHost && !isWindows(lostId))lostId=undefined;
+  endConnection?.();
 }
 
 const permittedOperations=['deliver','speech','pair','forgetDevice','list','read','receipt','sensorCheck','send','create','steer'];
@@ -1004,13 +1132,18 @@ function request<T>(fields: Record<string, unknown>,backgroundNotice=false): Pro
   const current = socket;
   if (!current || current.readyState !== WebSocket.OPEN) return Promise.reject(new Error('请先在手机上配对电脑'));
   const id = ++nextId;
+  // A cold Windows connection needs a fresh authorized list before routing.
+  const remote=typeof fields.threadId==='string' && isWindows(fields.threadId);
+  const budget=fields.op==='create' ? (remote?105000:95000)
+    : fields.op==='send'||fields.op==='steer' ? (remote?55000:45000)
+    : remote && ['read','receipt','deliver'].includes(String(fields.op)) ? 32000 : 25000;
   return new Promise<unknown>((resolve, reject) => {
     const timeout = timers.setTimeout(() => {
       if (pending.delete(id)) {
-        reject(new Error(['send', 'create','steer'].includes(String(fields.op)) ? '提交结果未知，请先核对会话历史' : '电脑响应超时，请重新配对'));
-        if(!backgroundNotice)current.close();
+        reject(new Error(['send', 'create','steer','deliver'].includes(String(fields.op)) ? '提交结果未知，请先核对会话历史' : '电脑响应超时，请重新配对'));
+        if(!backgroundNotice && current===socket)endConnection?.();
       }
-    }, fields.op === 'create' ? 95000 : fields.op === 'send' || fields.op === 'steer' ? 45000 : 25000);
+    }, budget);
     pending.set(id, {
       resolve(value) { timers.clearTimeout(timeout); resolve(value); },
       reject(error) { timers.clearTimeout(timeout); reject(error); },
@@ -1091,14 +1224,14 @@ function drawQuestion(){
   if(!picker)return;
   leaveOriginal();
   const frame=picker.frame();
-  setHeading(frame.title,true);
+  setHeading(mode.multiHost ? destination()+' · '+frame.title : frame.title,true,frame.restricted);
   render(glassPage,frame.badge);
   render(bodySize,22);
   render(bodyHeight,30);render(thirdHeight,30);
   render(extraHeight,0);
-  render(glassLine1,frame.rows[0]);
-  render(glassLine2,frame.rows[1]);
-  render(glassLine3,frame.rows[2]);
+  render(glassLine1,frame.restricted?privacyNote:frame.rows[0]);
+  render(glassLine2,frame.restricted?'':frame.rows[1]);
+  render(glassLine3,frame.restricted?'':frame.rows[2]);
   render(glassLine4,'');
   render(display,frame.rows.join('\n'));
   render(pageLabel,frame.badge);
@@ -1159,8 +1292,9 @@ function presentQuestion(ask?:ChoicePrompt,manual=false){
     return;
   }
   if(deliveryTicket!==undefined){
-    timers.clearTimeout(deliveryTicket);deliveryTicket=undefined;render(sendNotice,'');render(sendHeight,0);
+    timers.clearTimeout(deliveryTicket);deliveryTicket=undefined;setDeliveryNotice('');render(sendHeight,0);
   }
+  resetTaskDial();
   picker=new QuestionPages(ask);
   nodTarget=undefined;
   head.review(false);
@@ -1189,7 +1323,7 @@ async function browseQuestion(action:number){
     drawQuestion();
   }else if(!transcript && !draft.get().trim() && !newSource && !uncertain && !voiceThread && !voiceBusy){
     closeQuestion(true,true);
-    await select(action===0?-1:1);
+    await wheelSelect(action);
   }
 }
 
@@ -1199,7 +1333,7 @@ function drawGlass() {
   const notice=voiceThread && !compact ? (prompt?'提问 · '+prompt.questions[0].title:incoming):'';
   if(liveLine || notice){
     const chars=Array.from(liveLine).slice(notice?-40:-60);
-    if(notice)chars.unshift(...Array.from(notice+' '.repeat(20)).slice(0,20));
+    if(notice)chars.unshift(...Array.from(lensCopy(notice)+' '.repeat(20)).slice(0,20));
     render(bodySize,22);render(bodyHeight,30);render(thirdHeight,30);render(extraHeight,0);
     render(glassLine1,chars.slice(0,20).join(''));render(glassLine2,chars.slice(20,40).join(''));
     render(glassLine3,chars.slice(40).join(''));render(glassLine4,'');
@@ -1215,7 +1349,9 @@ function drawGlass() {
   render(thirdHeight,layout.rows===2?0:layout.rows===4?23:30);
   render(extraHeight,layout.rows===4?23:0);
   const chars=Array.from(pages[page] || '暂无消息');
-  const lines=angles?angles.split('\n'):hidden?[]:overviewRows??reading?.lines;
+  const restricted=anchors[page] && restrictedEntries[anchors[page].entry];
+  const lines=angles?angles.split('\n'):hidden?[]:restricted?
+    [transcript?'草稿已遮蔽':'内容已遮蔽','请在手机核对']:overviewRows??reading?.lines;
   const row=(i:number)=>lines?(lines[i]||''):chars.slice(i*layout.columns,(i+1)*layout.columns).join('');
   render(glassLine1,row(0));
   render(glassLine2,row(1));
@@ -1233,12 +1369,14 @@ function toggleCompact() {
 
 function showText(entries:string[],anchor?:{entry:number;offset:number}){
   shown=entries;
+  restrictedEntries=[];
   readingPages.length=0;
   pages=[];
   anchors=[];
   page=0;
   entries.forEach((text,entry)=>{
     const legacy=text.startsWith('摘要 · ');
+    if(transcript || legacy)restrictedEntries[entry]=lensSensitive(text);
     if(transcript || (legacy && !autoFont)){
       const chars=Array.from(text.replace(/\s+/gu,' ').trim());
       for(let offset=0;offset<chars.length;offset+=60){
@@ -1255,6 +1393,7 @@ function showText(entries:string[],anchor?:{entry:number;offset:number}){
       input='摘要：'+[0,20,40].map(i=>chars.slice(i===0?5:i,i+20).join('').replace(/\u200b/gu,'').trim()).filter(Boolean).join('，');
     }
     const clean=cleanReading(input);
+    if(!restrictedEntries[entry])restrictedEntries[entry]=restrictedReading(input,clean);
     for(const part of fitReading(clean,autoFont?undefined:bodyMode)){
       if(anchor?.entry===entry && part.start<=anchor.offset)page=pages.length;
       anchors.push({entry,offset:part.start});
@@ -1275,7 +1414,7 @@ async function refreshHistory(background = false) {
     if (version !== reading || threads[selection]?.id !== thread.id) return;
     const recovered = taskCode === 'syncError';
     const previousCode = taskCode;
-    const previousHint=busyHint(),oldProblem=deliveryIssue();
+    const previousHint=busyHint(),oldProblem=deliveryIssue(),wasQueue=reviewQueue();
     const wasBlocked = !queueAvailable || queuePending || sent.has(thread.id);
     taskCode = history.task ?? history.status;
     queueAvailable = history.queueAvailable === true;
@@ -1284,27 +1423,27 @@ async function refreshHistory(background = false) {
     steerReady=history.steerReady!==false;
     if(mode.macOutbox)history.outbox?.forEach(entry=>deliveryState(thread.id,entry));
     // If another operation started after recording began, keep our own
-    // transcript, bind to the selected thread and show a fresh countdown.
+    // transcript, bind to the selected thread and update the confirmation prompt.
     if(macDelivery() && running() && draftTurn===undefined && draftThread===thread.id &&
        !submitting && !uncertain && draft.get().trim()){
       draftTurn=latestTurn||null;
       void saveSpeech();
-      if(reviewOwner!==undefined)reviewDraft();
+      if(reviewing)reviewDraft();
     }
     updatePermission();
-    if(reviewOwner!==undefined && (taskCode==='approval' || taskCode==='input'))holdDraft();
-    if(reviewOwner!==undefined && deliveryIssue()){
+    if(reviewing && (taskCode==='approval' || taskCode==='input'))holdDraft();
+    if(reviewing && deliveryIssue()){
       stopReview();
       feedback(deliveryIssue());
     }
     sentReceipt(thread,history);
     const waiting = sent.get(thread.id);
     const active = ['running', 'inProgress', 'input', 'approval'].includes(taskCode);
-    const queueHint = inOutbox(thread.id)?'现在正在排队 · Mac 已接收':queuePending
+    const queueHint = inOutbox(thread.id)?'现在正在排队 · '+destination(thread.id)+' 已接收':queuePending
       ? waiting && Date.now() - waiting.at > 60000 ? '已排队 · 请在电脑打开此会话' : '下一条已排队'
       : waiting ? '待同步 · 请在电脑核对' : '';
     const desktopPrompt=taskCode==='input' && !!history.prompt;
-    showTask(desktopPrompt?'待 Mac 处理':!active && (queuePending || waiting) ? (queuePending ? '已排队' : '待同步') : labels[taskCode] ?? labels.unknown, history.timing);
+    showTask(desktopPrompt?'待 '+destination(thread.id)+' 处理':!active && (queuePending || waiting) ? (queuePending ? '已排队' : '待同步') : labels[taskCode] ?? labels.unknown, history.timing);
     if (mode.delivery === 'queue' && !picker && !history.prompt && !voiceThread && !transcript && !learning && !submitting && !uncertain && !blockedHint) {
       const normal=compact?'':busyHint() || defaultHint;
       if (queueHint || /已排队|待同步|正在提交|现在正在排队/u.test(hint.get()) ||
@@ -1328,7 +1467,7 @@ async function refreshHistory(background = false) {
     const changed = historyPages.length !== entries.length || entries.some((text, i) => text !== historyPages[i]);
     if(voiceThread && changed && entries.length && !newSource){
       const last=history.messages[history.messages.length-1];
-      if(last && (last.role==='Codex' || last.role==='摘要'))incoming='回复 · '+cleanReading(last.text).replace(/^摘要 · /u,'').replace(/[\s\u200b]+/gu,' ');
+      if(last && (last.role==='Codex' || last.role==='摘要'))incoming='回复 · '+cleanReading(lensCopy(last.text)).replace(/^摘要 · /u,'').replace(/[\s\u200b]+/gu,' ');
     }
     if (changed || !background || recovered) {
       historyPages = entries;
@@ -1340,8 +1479,8 @@ async function refreshHistory(background = false) {
     }
     presentQuestion(history.prompt);
     if(voiceThread)drawGlass();
-    if(transcript && !picker && !uncertain && !submitting && !reviewOwner && draft.get()===transcript &&
-       (oldProblem!==deliveryIssue() || previousHint!==busyHint()) && !newSource)feedback(confirmHint());
+    if(transcript && !picker && !uncertain && !submitting && draft.get()===transcript &&
+       (oldProblem!==deliveryIssue() || previousHint!==busyHint() || wasQueue!==reviewQueue()) && !newSource)feedback(confirmHint());
     if(canFollowUp() && !submitting && (taskCode!==previousCode || wasBlocked)){
       stopReview();feedback(followHint);
     }
@@ -1359,7 +1498,7 @@ async function refreshHistory(background = false) {
   } finally {
     if (version === reading) {
       fetching = false;
-      if(syncDraftNod() && !reviewOwner)feedback(confirmHint());
+      if(syncDraftNod())feedback(confirmHint());
     }
   }
 }
@@ -1369,11 +1508,11 @@ function updateTask() {
   void refreshHistory(true).catch(report);
 }
 
-function canSwitch() {
+function canSwitch(leavingNew = false) {
   if(picker)return false;
   trackDraft();
   if (uncertain) { feedback('结果待核对，请先在电脑确认'); return false; }
-  if (newSource) { feedback('请先完成新建，或左转取消'); return false; }
+  if (newSource && !leavingNew) { feedback('请先完成新建，或左转取消'); return false; }
   if (voiceThread || submitting || draft.get().trim() || learning) {
     feedback(learning ? '请先完成拨轮校准' : voiceThread || submitting ? '请先结束语音或等待提交完成'
       : transcript && !uncertain ? confirmHint() : '请先在手机确认或清空草稿');
@@ -1382,10 +1521,47 @@ function canSwitch() {
   return true;
 }
 
-async function select(offset: number) {
-  if (!threads.length || !canSwitch()) return;
-  if (selection + offset < 0 || selection + offset >= threads.length) {
-    feedback(offset < 0 ? '已经是第一个任务' : '已经是最后一个任务');
+async function select(offset: number, fromWheel=false) {
+  const previous=lastTaskTurn;
+  resetTaskDial();
+  if (!threads.length) return;
+  if (selection < 0) {
+    if (!canSwitch()) return;
+    lostId = undefined;
+    selection = offset > 0 ? 0 : threads.length - 1;
+    await openSelected();
+    return;
+  }
+  if (newSource) {
+    if (!canSwitch(true)) return;
+    // An empty slot can be left without submitting or cancelling an operation.
+    if (offset > 0) selection = 0;
+    newSource = undefined;
+    await openSelected();
+    return;
+  }
+  if (!canSwitch()) return;
+  if (fromWheel && wheelJump>1) {
+    // Decide on input, before reading history. Never wait for a second
+    // event and never open or fetch intermediate conversations.
+    const now=Date.now();
+    lastTaskTurn={direction:offset,at:now};
+    if(previous && previous.direction===offset && now>=previous.at && now-previous.at<=quickIntervalMs){
+      const target=Math.max(0,Math.min(threads.length-1,selection+offset*wheelJump));
+      if(target===selection){
+        feedback(offset<0?'已到任务 01 · 停稳后左拨新建':'已经是最后一个任务');
+        return;
+      }
+      offset=target-selection;
+    }
+  }
+  if (selection === 0 && offset < 0) {
+    resetTaskDial();
+    beginNew();
+    return;
+  }
+  if (selection + offset >= threads.length) {
+    feedback('已经是最后一个任务');
     return;
   }
   selection += offset;
@@ -1399,7 +1575,7 @@ async function openSelected() {
   blockedHint = '';
   render(permission,mode.delivery === 'queue' ? '发送至当前任务 · 沿用原会话权限' : mode.delivery === 'direct' ? '旧版直发 · 只读' : '仅浏览 · 请升级电脑桥接');
   setHeading(threads[selection].title);
-  position.set(taskPosition());
+  setTaskHeader(threads[selection].id);
   render(status,taskPosition());
   render(hint,compact ? '' : defaultHint);
   taskCode = 'syncing';
@@ -1415,6 +1591,55 @@ async function openSelected() {
 }
 
 let listing:WebSocket|LocalWss|undefined;
+let winRetryAt=0;
+let winRetryDelay=10000;
+function scheduleWinRetry(){
+  winRetryDelay=10000;
+  winRetryAt=Date.now()+winRetryDelay;
+}
+function taskListVisible(){
+  return foreground() || appContext.isSceneVisible('phone');
+}
+function showHostAvailability(hasWin:boolean){
+  if(mode.multiHost)render(desktopMode,(mode.shared?'桥接已共享':'独立服务')+
+    (hasWin?' · Mac + Win · 提问只读':' · Win 暂无任务 · 自动重试中'));
+}
+function canRecoverWindows(){
+  return mode.multiHost && !lostId && !threads.some(t=>isWindows(t.id)) &&
+    (!threads.length || !!threads[selection]) && taskListVisible() &&
+    !connecting && !changingPair && !submitting && !uncertain && !unconfirmed && !probing &&
+    !newSource && !picker && !voiceThread && !voiceBusy && !reviewing &&
+    !transcript && !draftThread && !draft.get().trim() && !learning && !trial &&
+    !head.calibrating && !head.zeroing && !motionCheck.busy;
+}
+// An incomplete first list can leave an otherwise healthy Mac task selected.
+// Recover only missing Windows rows. Do not reset Mac history, paging or dial state.
+async function recoverWindows(){
+  const channel=socket;
+  if(!channel || channel.readyState!==WebSocket.OPEN || listing===channel ||
+     Date.now()<winRetryAt || !canRecoverWindows())return;
+  const version=listVersion, selected=threads[selection];
+  listing=channel;
+  winRetryDelay=Math.min(winRetryDelay*2,60000);
+  winRetryAt=Date.now()+winRetryDelay;
+  try{
+    const rows=await request<Thread[]>({op:'list',multiHost:true,...(mode.winRecovery?{recoverWindows:true}:{})},true);
+    if(socket!==channel || version!==listVersion || selected!==threads[selection] ||
+       !canRecoverWindows() || !Array.isArray(rows))return;
+    const remote=rows.filter(t=>typeof t?.id==='string' && isWindows(t.id));
+    if(!remote.length)return;
+    const oldPosition=position.get();
+    threads=threads.concat(remote).sort((a,b)=>(b.updatedAt??0)-(a.updatedAt??0));
+    selection=selected?threads.indexOf(selected):0;
+    showHostAvailability(true);
+    if(!selected){await openSelected();return;}
+    render(position,taskPosition());
+    if(status.get()===oldPosition)render(status,taskPosition());
+    updatePermission();
+  }finally{
+    if(listing===channel)listing=undefined;
+  }
+}
 async function reloadThreads(){
   const channel=socket;
   if(!channel || listing===channel)return;
@@ -1423,17 +1648,42 @@ async function reloadThreads(){
   finally{if(listing===channel)listing=undefined;}
 }
 async function loadThreads() {
-  if (threads.length && !canSwitch()) return;
+  if (threads[selection] && !canSwitch()) return;
   const version = ++listVersion;
-  const result = await request<Thread[]>({ op: 'list' });
-  if (version !== listVersion || (threads.length && !canSwitch())) return;
+  const result = await request<Thread[]>({ op: 'list', multiHost: true });
+  if (version !== listVersion || (threads[selection] && !canSwitch())) return;
+  resetTaskDial();
+  const hasWin=result.some(t=>isWindows(t.id));
+  if (hasWin) mode.multiHost=true;
+  if(mode.multiHost && !hasWin)scheduleWinRetry();
+  showHostAvailability(hasWin);
   const lockedId = unconfirmed?.threadId ?? newSource ?? draftThread;
   const selectedId = lockedId ?? threads[selection]?.id ?? lostId;
   lostId=undefined;
   ++reading;
   fetching = false;
+  // Losing one computer must never silently retarget the next recording.
+  if (selectedId && (mode.multiHost || isWindows(selectedId)) && !result.some(t=>t.id===selectedId)) {
+    threads=result;
+    selection=-1;
+    lostId=selectedId;
+    taskCode='offline';
+    latestTurn=undefined;
+    queuePending=queueAvailable=steerReady=false;
+    clearQuestion();
+    stopReview();
+    setTaskHeader(selectedId,false);
+    showTask(destination(selectedId)+' 任务未连接');
+    setHeading(lockedId?'原任务未连接 · 草稿已保留':'原任务暂不在列表');
+    render(permission,'请刷新，恢复后核对原会话');
+    historyPages=[];
+    showText([]);
+    feedback(lockedId?'请刷新原任务 · 清空可退出':threads.length?'等待恢复 · 转动切换任务':'请稍候或在手机刷新');
+    return;
+  }
   if (lockedId && !result.some(item => item.id === lockedId)) {
     threads = [];
+    setTaskHeader(lockedId,false);
     showTask('草稿待处理');
     feedback('原任务不在列表，请刷新或清空草稿');
     showText([]);
@@ -1442,7 +1692,14 @@ async function loadThreads() {
   threads = result;
   for(const id of seenTurns.keys())if(!threads.some(t=>t.id===id))seenTurns.delete(id);
   for(const id of completionEvents)if(!threads.some(t=>t.id===id))completionEvents.delete(id);
-  if (!threads.length) { setHeading('Codex iO'); showTask('空闲'); feedback('没有找到本地会话'); showText([]); return; }
+  if (!threads.length) {
+    setHeading('Codex iO');
+    setTaskHeader();
+    showTask('空闲');
+    feedback(mode.multiHost?'Mac 和 Win 暂无任务 · 自动重试中':'没有找到本地会话');
+    showText([]);
+    return;
+  }
   selection = Math.max(0, threads.findIndex(thread => thread.id === selectedId));
   trackDraft();
   if (newSource) showNew();
@@ -1503,11 +1760,13 @@ async function pairComputer(source: 'scan' | 'paste' | 'manual') {
     let code = pairing.get();
     if (source === 'scan') {
       render(status,'请扫描 Codex 电脑配对码');
-      const result = await scanner.scan({ formats: ['qrCode'] });
+      const result = await scanner.scan({ formats: ['qrCode'] }).catch(()=>{
+        throw Error('相机未授权或扫码失败，请手动输入电脑配对码');
+      });
       if (!result) { render(status,'已取消扫码'); return; }
       code = result.text;
     } else if (source === 'paste') {
-      code = (await clipboard.read()) ?? '';
+      code = (await clipboard.read().catch(()=>{throw Error('剪贴板不可用，请手动输入电脑配对码');})) ?? '';
       if (!code.trim()) throw new Error('剪贴板里没有配对码');
     }
     const { url, certificateSha256, token } = parsePairingCode(code);
@@ -1540,14 +1799,23 @@ function openConnection(link:Connection) {
   try { current = pin?new LocalWss(pin):new WebSocket(url); }
   catch {sessionGrant=undefined;cancelRetry();macState.set('雷鸟未建立安全连接 · 请重扫或检查宿主版本');return;}
   socket = current;
+  handshakeDue=Date.now()+handshakeMs;
+  const watchdog=timers.setTimeout(()=>{
+    if(current!==socket || !handshakeDue)return;
+    endConnection?.();
+    if(remembered)macState.set('连接超时 · 自动重试中，请检查私网');
+  },handshakeMs);
   current.onopen = () => {
     if (current !== socket || version!==connectionVersion) return;
     void request<Mode & {device?:string}>(link.device ? {op:'pair',device:link.device} :
       {op:'pair',token:link.token,remember:true}).then(result => {
       if (current !== socket || version!==connectionVersion) return;
+      timers.clearTimeout(watchdog);
+      handshakeDue=0;
       retryNumber=0;
       const {device,...settings}=result??{};
       mode=settings;
+      scheduleWinRetry();
       setSummary(summaryOn);
       render(desktopMode,mode.shared?'桥接已共享 · 提问只读':'独立服务 · 提问只读');
       // Both trust paths bind audio and saved drafts to this authenticated socket.
@@ -1566,9 +1834,22 @@ function openConnection(link:Connection) {
       } else macState.set('已连接 · '+url.slice(6,-6)+(link.device?' · 自动重连':' · 仅本次有效'));
       showVoiceMode();
       pairing.set('');
-      poll = timers.setInterval(()=>{updateTask();pollOther();showNextBanner();}, 5000);
+      poll = timers.setInterval(()=>{
+        if(current!==socket)return;
+        if (lostId && !threads[selection] && taskListVisible()) void reloadThreads().catch(report);
+        else {
+          void recoverWindows().catch(()=>undefined);
+          updateTask();
+        }
+        pollOther();
+        showNextBanner();
+      }, 5000);
       return loadSpeech(current).then(()=>{if(socket===current)return reloadThreads();});
-    }).catch(e=>{if(current===socket && version===connectionVersion)report(e);});
+    }).catch(e=>{
+      if(current!==socket || version!==connectionVersion)return;
+      if(handshakeDue)endConnection?.();
+      report(e);
+    });
   };
   current.onmessage = (event:{data:unknown}) => {
     if (current !== socket || typeof event.data !== 'string') return;
@@ -1582,21 +1863,24 @@ function openConnection(link:Connection) {
       if (reply.error) waiting?.reject(new Error(reply.uncertain && !reply.error.includes('结果未知') ? '提交结果未知，请核对历史' : reply.error));
       else waiting?.resolve(reply.result);
     }
-    if(reply.threadId && reply.event){
+    if(!changingPair && reply.threadId && reply.event){
       const id=reply.threadId;
       if(bannerEnabled && reply.event==='turn/completed' && threads.some(t=>t.id===id))completionEvents.add(id);
       if(id===threads[selection]?.id)updateTask();
       else if(reply.event==='turn/completed' || reply.event==='turn/started')checkOther(id);
     }
   };
-  current.onclose = (event:{code:number;reason?:string}) => {
+  const finish = (event:{code:number;reason?:string}) => {
     if (socket !== current) return;
+    timers.clearTimeout(watchdog);
+    handshakeDue=0;
+    endConnection=undefined;
     clearQuestion();
     socket = undefined;
     audioPeer=undefined;
     audioCertificate=undefined;
     resetBanners();
-    if(remembered)lostId=threads[selection]?.id??lostId;
+    if(remembered || (mode.multiHost && !changingPair)) lostId=threads[selection]?.id??lostId;
     timers.clearInterval(poll);
     poll = undefined;
     fetching = false;
@@ -1605,6 +1889,7 @@ function openConnection(link:Connection) {
     trackDraft();
     ++listVersion;
     taskCode = 'offline';
+    clearRotation();
     historyPages = [];
     showTask('Mac 未连接');
     const rejected=event.code===1008 && event.reason!=='pairing required';
@@ -1614,7 +1899,7 @@ function openConnection(link:Connection) {
     for (const waiting of pending.values()) waiting.reject(new Error('电脑连接已断开'));
     pending.clear();
     threads = [];
-    position.set('');
+    setTaskHeader();
     render(permission,'请先配对电脑');
     speechInfo.set('');
     mode = {};
@@ -1628,18 +1913,31 @@ function openConnection(link:Connection) {
       macState.set('配对失效 · 请重新扫码');
     } else if(remembered) {macState.set('重连中 · 如 Mac 已换 IP 请重新扫码');retry();}
   };
-  current.onerror = () => render(status,'连接失败，请检查电脑程序和网络');
+  current.onclose=finish;
+  endConnection=()=>{
+    if(current!==socket)return;
+    finish({code:1006});
+    try{current.close();}catch{/* Already detached from this channel. */}
+  };
+  current.onerror = () => {
+    if(current!==socket)return;
+    endConnection?.();
+    if(remembered)macState.set('网络连接失败 · 自动重试中，请检查私网');
+  };
 }
 
 function showNew() {
+  resetTaskDial();
   ++reading;
   fetching = false;
   taskCode = 'new';
-  position.set('待创建');
-  showTask('新会话');
+  clearQuestion();
+  setTaskHeader(newSource);
+  showTask('新建任务');
   setHeading('项目 · ' + threads[selection].projectLabel);
+  render(title,taskPosition() + ' · 项目 · ' + threads[selection].projectLabel);
   render(permission,'新会话首轮只读 · 不复制历史');
-  historyPages = ['按下说出第一条消息，确认后才创建会话'];
+  historyPages = ['待创建 · 按下说话，确认后新建任务'];
   showText(historyPages);
   if (uncertain) feedback('创建结果未知 · 请在电脑核对');
   else if (transcript) preview();
@@ -1656,7 +1954,8 @@ function beginNew() {
 }
 
 async function acknowledge(op: Operation, result: Result) {
-  if (op.op === 'create' && (!result.thread?.id || result.thread.id === op.threadId || !result.turnId)) throw new Error('创建结果未知');
+  if (op.op === 'create' && (!result.thread?.id || result.thread.id === op.threadId ||
+      isWindows(result.thread.id)!==isWindows(op.threadId) || !result.turnId)) throw new Error('创建结果未知');
   if (op.op === 'steer' && (result.steered!==true || !op.before || result.turnId!==op.before)) throw new Error('提交结果未知');
   if (op.op === 'send' && result.mac){
     if(result.mac.operationId!==op.operationId ||
@@ -1670,7 +1969,10 @@ async function acknowledge(op: Operation, result: Result) {
   if (op.op === 'create' && result.thread) {
     newSource = undefined;
     ++listVersion;
-    threads = [result.thread, ...threads.filter(t => t.id !== result.thread?.id)].slice(0, 24);
+    const created=result.thread;
+    let sameHost=1;
+    threads = [created, ...threads.filter(t => t.id !== created.id &&
+      (isWindows(t.id)!==isWindows(created.id) || ++sameHost<=24))];
     selection = 0;
     deliveryPopup('发送成功 · 已新建会话');
     await openSelected();
@@ -1685,7 +1987,7 @@ async function acknowledge(op: Operation, result: Result) {
   }
   if(result.mac){
     showText(historyPages);
-    feedback('Mac 已接收 · 等待投递');
+    feedback(destination(op.threadId)+' 已接收 · 等待投递');
     deliveryState(op.threadId,result.mac,true);
     await refreshHistory();
     return;
@@ -1700,6 +2002,7 @@ async function acknowledge(op: Operation, result: Result) {
 }
 
 async function submit() {
+  if(removeOpen.get() || changingPair)return;
   stopReview();
   if (trial || submitting || voiceThread || learning || picker) return;
   trackDraft();
@@ -1833,7 +2136,7 @@ function foreground(){
 }
 
 function recordButton(){
-  render(recordLabel,voiceThread?'结束':'说话');
+  render(recordLabel,voiceThread?'结束':micPrompt?'确认录音':'说话');
 }
 function cancelRecording(){stopVoice();feedback('已取消录音');}
 const limits=[5,10,15,20];
@@ -1848,6 +2151,7 @@ let audioCertificate:string|undefined;
 let useMac=true,engineLoaded=false;
 const macColor=state(0x087661), hostColor=state(0x203438);
 const limitNote=state('连续静音 15 秒后停止 · 说话时不计总时长');
+const messagePlaceholder=state('输入消息，或用眼镜录音给 Mac 转写');
 const liveInfo=state('眼镜收音，经私网传给已配对的 Mac 本地识别。');
 function renderLimit(){
   const n=useMac?quietSeconds:recordSeconds;
@@ -1857,6 +2161,7 @@ function renderLimit(){
   render(limitNote,(voiceThread?'下次生效 · ':'')+note);
 }
 function showVoiceMode(){
+  render(messagePlaceholder,useMac?'输入消息，或用眼镜录音给 Mac 转写':'输入消息，或用雷鸟语音（可能联网）');
   render(macColor,useMac?0x087661:0x203438);
   render(hostColor,useMac?0x203438:0x087661);
   const note=useMac?'眼镜收音 · 音频经私网传给已配对的 Mac 本地转写，预览可能修订。':'雷鸟识别可能联网 · 仅向 Mac 发送文字，停顿可能提前结束。';
@@ -1870,7 +2175,7 @@ function chooseEngine(mac:boolean){
     if(voiceThread || submitting || transcript || draft.get().trim()){
       render(liveInfo,'请先结束录音并处理草稿');return;
     }
-    useMac=mac;
+    cancelMicPrompt();useMac=mac;
     showVoiceMode();
     await storage.set('voiceEngine.v1',mac?'mac':'rayneo');
   }).catch(()=>render(liveInfo,'转写方式仅本次有效'));
@@ -1879,23 +2184,6 @@ async function inspectVoice(){
   const note=useMac?await checkGlassesMic():await checkSpeech();
   render(liveInfo,note);
   render(speechInfo,note);
-}
-let autoReview=true;
-let reviewSettingsReady=false;
-const autoReviewLabel=state('倒计时自动发送 · 开');
-const autoReviewColor=state(0x087661);
-function applyReview(on:boolean){
-  autoReview=on;
-  render(autoReviewLabel,on?'倒计时自动发送 · 开':'倒计时自动发送 · 关');
-  render(autoReviewColor,on?0x087661:0x203438);
-}
-function toggleReview(){
-  holdDraft();
-  settingWrites=settingWrites.then(async()=>{
-    await loadVoiceSettings();
-    applyReview(!autoReview);
-    await storage.set('voiceAutoReview.v1',autoReview);
-  }).catch(()=>render(limitNote,'倒计时设置未保存'));
 }
 const summaryKey='onePageSummary.v1';
 let summaryOn=true;
@@ -1921,13 +2209,18 @@ function toggleSummary(){
 let loadedSettings:Promise<void>|undefined;
 function loadVoiceSettings(){
   return loadedSettings??=Promise.all([
+    storage.get<number|{jump:number}>(wheelStepKey).then(saved=>{
+      if(typeof saved==='number' && stepOptions.includes(saved))applyWheelSteps(saved);
+      else if(saved && typeof saved==='object' && jumpOptions.includes(saved.jump))applyWheelSteps(1,saved.jump);
+    }).catch(()=>{applyWheelSteps(1);render(stepNote,'读取失败 · 本次逐个切换');}),
     storage.get<boolean>(summaryKey).then(on=>setSummary(on!==false))
       .catch(()=>{setSummary(false);render(summaryHelp,'设置读取失败，本次不附加摘要要求。');}),
+    storage.get<string>('macAudioNotice.v1').then(v=>{if(!changingPair && typeof v==='string')macAudioNotice=v;}).catch(()=>undefined),
+    storage.get<boolean>('rayAudioNotice.v1').then(v=>{rayAudioNotice=v===true;}).catch(()=>undefined),
     storage.get<string>('voiceEngine.v1').then(engine=>{
       useMac=engine!=='rayneo';
       showVoiceMode();
-      engineLoaded=true;
-    }).catch(()=>{engineLoaded=true;render(liveInfo,'读取失败 · 本次使用 Mac 本地转写');}),
+    }).catch(()=>{render(liveInfo,'读取失败 · 本次使用 Mac 本地转写');}),
     storage.get<number>(quietKey).then(n=>{
       if(typeof n==='number' && limits.includes(n))quietSeconds=n;
       renderLimit();
@@ -1936,13 +2229,10 @@ function loadVoiceSettings(){
       if(typeof n==='number' && limits.includes(n))recordSeconds=n;
       renderLimit();
     }).catch(()=>render(limitNote,'读取失败 · 暂用 20 秒')),
-    storage.get<boolean>('voiceAutoReview.v1').then(saved=>{
-      if(typeof saved==='boolean')applyReview(saved);
-    }).catch(()=>applyReview(false)).then(()=>{reviewSettingsReady=true;}),
     storage.get<boolean>('completionBanner.v1').then(on=>{
       if(typeof on==='boolean')setBannerEnabled(on);
     }).catch(()=>undefined),
-  ]).then(()=>undefined);
+  ]).then(()=>{engineLoaded=true;});
 }
 let settingWrites=Promise.resolve();
 function chooseLimit(n:number){
@@ -1959,9 +2249,10 @@ let hardStop:ReturnType<typeof timers.setTimeout>|undefined;
 let captureClock:ReturnType<typeof timers.setInterval>|undefined;
 let previewTimer:ReturnType<typeof timers.setTimeout>|undefined;
 let pendingLine='',liveLine='',incoming='';
+let privatePreview=false;
 const temporaryLine=state(''),temporaryHeight=state(0);
 function previewLine(text:string){
-  liveLine=text;
+  liveLine=privatePreview && text?privacyNote:text;
   render(temporaryLine,text?'识别中 · '+Array.from(text).slice(-50).join(''):'');
   render(temporaryHeight,text?76:0);
   drawGlass();
@@ -1983,12 +2274,14 @@ function releaseVoice(){
   voiceThread=undefined;
   voiceBusy=false;
   incoming='';
+  privatePreview=false;
   previewLine('');
   recordButton();
   renderLimit();
   armSleep();
 }
 function stopVoice(){
+  cancelMicPrompt();
   stopReview();
   mic?.cancel();
   cancelSpeech();
@@ -2017,7 +2310,47 @@ function discardDraft() {
   if (!threads.length && socket?.readyState === WebSocket.OPEN) void reloadThreads().catch(report);
 }
 
-async function voice(){
+let macAudioNotice='',rayAudioNotice=false;
+let noticeWrites=Promise.resolve();
+type MicPrompt={mac:boolean;channel:typeof socket;thread:string;at:number;note:string};
+let micPrompt:MicPrompt|undefined;
+let micPromptTimer:ReturnType<typeof timers.setTimeout>|undefined;
+function cancelMicPrompt(){
+  if(!micPrompt)return;
+  timers.clearTimeout(micPromptTimer);micPromptTimer=undefined;micPrompt=undefined;
+  recordButton();
+}
+function audioNotice(thread:string,pressed:boolean){
+  if(useMac?audioCertificate && macAudioNotice===audioCertificate:rayAudioNotice)return true;
+  const p=micPrompt,now=Date.now();
+  if(p && p.channel===socket && p.thread===thread && p.mac===useMac && now>=p.at && now-p.at<15000 && hint.get()===p.note){
+    if(!pressed || now-p.at<350)return false;
+    cancelMicPrompt();
+    if(useMac){
+      const cert=audioCertificate;
+      if(!cert)return false;
+      macAudioNotice=cert;
+      noticeWrites=noticeWrites.then(()=>storage.set('macAudioNotice.v1',cert)).catch(()=>undefined);
+    }else{
+      rayAudioNotice=true;
+      void storage.set('rayAudioNotice.v1',true).catch(()=>undefined);
+    }
+    return true;
+  }
+  cancelMicPrompt();
+  const note=useMac?'眼镜音频传至 Mac · 再按录音 · 左转取消':'雷鸟转写可能联网 · 再按录音 · 左转取消';
+  const prompt={mac:useMac,channel:socket,thread,at:now,note};
+  micPrompt=prompt;
+  render(recordLabel,'确认录音');feedback(note);
+  micPromptTimer=timers.setTimeout(()=>{
+    if(micPrompt!==prompt)return;
+    cancelMicPrompt();if(hint.get()===note)feedback('未录音 · 按下说话');
+  },15000);
+  return false;
+}
+async function voice(pressed=true){
+  if(removeOpen.get() || changingPair)return;
+  resetTaskDial();
   if(!lensOpacity.get()){render(status,'请先抬头或按下拨轮唤醒');return;}
   if(voiceThread){if(!voiceBusy){if(mic)finishLocal?.();else finishSpeech();}return;}
   if(!engineLoaded)throw Error('正在读取录音设置，请稍候');
@@ -2029,19 +2362,23 @@ async function voice(){
   if(!thread || !channel || channel.readyState!==WebSocket.OPEN || poll===undefined)throw new Error('请先配对电脑并选择会话');
   if(!foreground())throw new Error('请先在眼镜上打开小程序');
   if(draft.get().trim() || transcript)throw new Error('请先发送或清空当前草稿');
+  if(!audioNotice(thread.id,pressed))return;
   stopReview();
   if(sourceOffset>=0)setPage(0);
   head.cancelZero();
   voiceThread=thread.id;
   voiceBusy=true;
-  const turn=captureTurn(),turnAtStart=latestTurn;
+  const turn=captureTurn();
   phoneNavigate?.('recording');
   feedback('正在打开眼镜麦克风…');
   const allowed=()=>foreground() && !!lensOpacity.get() && socket===channel &&
     channel.readyState===WebSocket.OPEN && thread.id===threads[selection]?.id && voiceThread===thread.id;
   const partial=(text:string)=>{
       if(!allowed() || voiceBusy || draft.get().trim())return;
-      pendingLine=text;
+      // A later partial can drop a sensitive prefix. Latch even a coalesced
+      // revision, and cap presentation memory independently of the final ASR.
+      privatePreview=privatePreview || text.length>1600 || lensSensitive(text,true);
+      pendingLine=Array.from(text).slice(-120).join('');
       if(previewTimer!==undefined)return;
       // Coalesce revisions before updating the two screens. A partial
       // never enters the editable draft, storage, review or transport.
@@ -2073,7 +2410,7 @@ async function voice(){
         if(!picker)feedback(confirmHint());
         return;
       }
-      reviewDraft(turnAtStart===latestTurn || (macDelivery() && turn===undefined && running()));
+      reviewDraft();
     };
   if(useMac){
     const silence=quietSeconds*1000;
@@ -2157,6 +2494,7 @@ async function voice(){
 }
 
 function calibrate() {
+  clearRotation();
   if (learning) { learning = undefined; lensFeedback('已取消校准'); return; }
   if (!threads.length) { lensFeedback('请先配对电脑'); return; }
   if (!canSwitch()) return;
@@ -2165,6 +2503,7 @@ function calibrate() {
 }
 
 async function wheel(event: KeyEvent) {
+  if(removeOpen.get()||changingPair)return;
   const key = (event.key || '').toLowerCase();
   const id = `${event.code}/${key}`;
   // Keep unknown vendor keys calibrated. Standard directions and presses
@@ -2174,7 +2513,12 @@ async function wheel(event: KeyEvent) {
   if(['ok','enter','confirm','select','center','dpadcenter','numpadenter'].includes(name))action=2;
   else if(['arrowleft','left','dpadleft'].includes(name))action=0;
   else if(['arrowright','right','dpadright'].includes(name))action=1;
-  render(wheelInfo,'最近拨轮操作 · '+(['左转','右转','按下'][action] || '未识别'));
+  if(micPrompt && action!==2){
+    cancelMicPrompt();feedback('已取消 · 未录音');return;
+  }
+  observeWheel(action);
+  if(!lensOpacity.get() || motionCheck.busy || trial || learning || head.calibrating ||
+     submitting || voiceThread || voiceBusy || transcript || picker?.browsable)resetTaskDial();
   // Recognize keys before waking. A sleeping press is consumed in full.
   if(!lensOpacity.get()){
     if(action===2){
@@ -2214,7 +2558,14 @@ async function wheel(event: KeyEvent) {
     await browseQuestion(action);return;
   }
   if (action < 0) { feedback('按键未识别，请在手机点校准拨轮'); return; }
-  if (!threads[selection]) { feedback(draftThread ? '原任务未连接，请在手机查看' : '请先配对电脑并选择会话'); return; }
+  if (!threads[selection]) {
+    if (selection < 0 && lostId) {
+      if(action===0 && ((newSource && !draft.get().trim()) || (transcript && draft.get()===transcript))) discardDraft();
+      else if(action!==2 && threads.length) await wheelSelect(action);
+      else feedback(destination(lostId)+' 任务未连接 · 请刷新');
+    } else feedback(draftThread ? '原任务未连接，请在手机查看' : '请先配对电脑并选择会话');
+    return;
+  }
   if (submitting) return;
   if(voiceThread){
     if(action===0)cancelRecording();
@@ -2229,9 +2580,7 @@ async function wheel(event: KeyEvent) {
     return;
   }
   if (action === 2) await voice();
-  else if (newSource) {
-    if (action === 0) discardDraft();
-  } else await select(action === 0 ? -1 : 1);
+  else await wheelSelect(action);
 }
 
 function button(label: string | State<string>, width: number | State<number>, action: () => void | Promise<void>, primary = false): UI {
@@ -2251,18 +2600,19 @@ function button(label: string | State<string>, width: number | State<number>, ac
     if (head.zeroing && (label===trialLabel || label==='校准拨轮')) {
       lensStatus('请先完成或取消归零');return;
     }
-    if ((label===learnLabel || label===zeroLabel) && (reviewOwner!==undefined || draft.get() || voiceThread || voiceBusy)) {
+    if ((label===learnLabel || label===zeroLabel) && (reviewing || draft.get() || voiceThread || voiceBusy)) {
       lensStatus('请先结束当前操作');return;
     }
     if (label !== sleepLabel && lensOpacity.get()) interact();
-    if (reviewOwner !== undefined && label!==originalLabel && label!==nodLabel && label !== '发送' && label !== '前页' && label !== '后页') holdDraft();
+    if (reviewing && label!==originalLabel && label!==nodLabel && label !== '发送' && label !== '前页' && label !== '后页') holdDraft();
     void Promise.resolve().then(action).catch(report);
   });
 }
 
-function line(str: string | State<string>, width: number | State<number>, height: number | State<number>, fontSize: number | State<number>, maxLines: number, muted = false): UI {
+const lensGreen=0x44ff66;
+function line(str: string | State<string>, width: number | State<number>, height: number | State<number>, fontSize: number | State<number>, maxLines: number): UI {
   return Text({ str, maxLines }).style({
-    width, height, fontSize, textColor: muted ? 0xa0cfaa : 0xe6ffea, backgroundColor: Color.argb(0),
+    width, height, fontSize, textColor:lensGreen, backgroundColor: Color.argb(0),
   });
 }
 
@@ -2283,17 +2633,14 @@ export class GlassesScene extends UIScene {
     void loadGestures();
     if (appContext.isSceneVisible('glasses')) void resumeHead();
     const offVisibility = appContext.onSceneVisibilityChanged(event => {
+      if(event.visible)resumeConnection();
       if (event.target === 'glasses' && event.visible) {
         foregroundLens=true;
         if(!head.calibrating && !head.enabled)void resumeHead();
-        if(!socket && !connecting && remembered && reconnect!==undefined) {
-          timers.clearTimeout(reconnect);
-          reconnect=undefined;
-          openConnection(remembered);
-        }
       }
       if (event.target === 'glasses' && !event.visible) {
-        foregroundLens=false;
+        foregroundLens=false;cancelMicPrompt();
+        clearRotation();
         syncDraftNod();
         hideBanner();
         clearQuestion();
@@ -2311,8 +2658,11 @@ export class GlassesScene extends UIScene {
     return Stack({gravity:'topCenter'},[
       Column({}, [
       Row({}, [
-        line(taskLabel, 318, 44, 32, 1),
-        line(position, 190, 44, 22, 1),
+        line(lensTaskLabel, 298, 44, 32, 1),
+        line(position, 146, 44, 22, 1),
+        Text({str:taskHost,maxLines:1,gravity:'centerEnd'}).style({
+          width:64,height:44,fontSize:26,textColor:lensGreen,backgroundColor:clear,
+        }),
       ]).style({ opacity:headerOpacity, width: 508, backgroundColor: clear }),
       Space(4),
       Row({}, [
@@ -2328,8 +2678,9 @@ export class GlassesScene extends UIScene {
       line(hint, 508, 26, 18, 1),
     ]).style({ opacity: lensOpacity, width: 540, height: 220, padding: { left: 16, right: 16, top: 8, bottom: 8 }, backgroundColor: clear }).onDispose(() => {
       offVisibility();
+      clearRotation();
       timers.clearTimeout(deliveryTicket);deliveryTicket=undefined;
-      render(sendHeight,0);render(sendNotice,'');
+      render(sendHeight,0);setDeliveryNotice('');
       clearQuestion();
       resetBanners();
       lensMounted = false;
@@ -2341,10 +2692,10 @@ export class GlassesScene extends UIScene {
       learning = undefined;
     }),
     Text({str:bannerText,maxLines:1,gravity:'centerStart'}).style({
-      width:508,height:52,fontSize:24,textColor:0xc1ffd9,backgroundColor:clear,
+      width:508,height:52,fontSize:24,textColor:lensGreen,backgroundColor:clear,
     }),
-    Text({str:sendNotice,maxLines:1,gravity:'center'}).style({
-      opacity:lensOpacity,width:504,height:sendHeight,fontSize:23,textColor:0xc1ffd9,backgroundColor:clear,
+    Text({str:lensSendNotice,maxLines:1,gravity:'center'}).style({
+      opacity:lensOpacity,width:504,height:sendHeight,fontSize:22,textColor:lensGreen,backgroundColor:clear,
     }),
     ]).style({width:540,height:220,backgroundColor:clear});
   }
@@ -2358,7 +2709,6 @@ const ink=0xf1faf8;
 const tabSelected=0x126552;
 const tabIdle=0x152529;
 const angleHelp='数值越小越灵敏，点角度恢复自动值';
-const phoneTaskSize=state(32);
 
 export class MobileScene extends UIScene {
   private readonly width = state(336);
@@ -2387,6 +2737,8 @@ export class MobileScene extends UIScene {
     super.onResize(size);
     const w=Math.max(220,Math.floor(size.width)-24);
     this.width.set(w);
+    render(phoneTaskWidth,w-58);
+    fitPhoneTask();
     this.half.set(Math.floor((w-8)/2));
     this.third.set(Math.floor((w-16)/3));
     this.fourth.set(Math.floor((w-24)/4));
@@ -2402,6 +2754,7 @@ export class MobileScene extends UIScene {
   }
   private navigate(index:number) {
     if(this.tabs.current()===index)return;
+    closeRemoval();
     if(index!==1) {
       if(voiceBusy||voiceThread)render(status,'眼镜录音中 · 在会话页结束或按拨轮');
       holdDraft();
@@ -2438,7 +2791,7 @@ export class MobileScene extends UIScene {
     const isCode = field === this.pairingField;
     return TextField({
       controller: field, bind: isCode ? pairing : draft,
-      placeholder: isCode ? '手动输入电脑配对码' : '输入消息，或用雷鸟语音（可能联网）',
+      placeholder: isCode ? '手动输入电脑配对码' : messagePlaceholder,
       readOnly: false, softKeyboard: 'auto', obscureText: isCode, autoCorrect: false,
       multiline: !isCode, maxLines: isCode ? 1 : 3, maxLength: isCode ? 256 : 1500,
       imeAction: isCode ? 'done' : 'newline',
@@ -2451,7 +2804,7 @@ export class MobileScene extends UIScene {
       .onEvent('focusChange', event => {
         if (!(event.data as TextFocusChangeData)?.focused) return;
         holdDraft();
-        if (isCode) this.linkScroll.scrollTo(258);
+        if (isCode) this.linkScroll.scrollTo(318);
         else this.chatScroll.scrollToEnd();
       });
   }
@@ -2461,6 +2814,7 @@ export class MobileScene extends UIScene {
       Column({},[
         this.heading('连接 Mac'),
         this.caption(desktopMode,42,2),
+        this.caption('扫码使用相机读取电脑配对码。点粘贴才读取剪贴板，也可在下方手动输入。',60,3),
         Text({str:macState,maxLines:3,gravity:'centerStart'}).style({
           width:this.width,height:84,padding:12,fontSize:16,textColor:ink,backgroundColor:panel,borderRadius:14,
         }),
@@ -2478,8 +2832,8 @@ export class MobileScene extends UIScene {
         ]),
         Space(24),this.heading('管理连接'),
         this.caption('断开会保留配对。忘记后需要重新扫码。'),
-        Row({},[button('断开',this.half,disconnect),Space(8),button('忘记配对',this.half,forgetMac)]),
-        Space(8),this.caption('Codex iO Mac   ·   0.2.31',28,1),Space(24),
+        Row({},[button('断开',this.half,disconnect),Space(8),button('忘记配对',this.half,()=>askRemoval('device'))]),
+        Space(8),this.caption('Codex iO（Mac 版）   ·   0.2.40',28,1),Space(24),
       ]).style({padding:{left:12,right:12,top:4,bottom:8}}),
     ]).style({width:Dimension.percent(1),height:this.viewport});
   }
@@ -2487,9 +2841,14 @@ export class MobileScene extends UIScene {
   private chat():UI {
     return Scroll({axis:'vertical',controller:this.chatScroll},[
       Column({},[
-        Text({str:taskLabel,maxLines:1,gravity:'centerStart'}).style({
-          width:this.width,height:44,fontSize:phoneTaskSize,textColor:mint,
-        }),
+        Row({},[
+          Text({str:taskLabel,maxLines:1,gravity:'centerStart'}).style({
+            width:phoneTaskWidth,height:44,fontSize:phoneTaskSize,textColor:mint,
+          }),
+          Text({str:taskHost,maxLines:1,gravity:'centerEnd'}).style({
+            width:58,height:44,fontSize:22,textColor:mint,
+          }),
+        ]),
         Text({str:title,maxLines:2,gravity:'centerStart'}).style({
           width:this.width,height:50,fontSize:19,textColor:ink,
         }),
@@ -2523,17 +2882,17 @@ export class MobileScene extends UIScene {
         Row({},[
           button('编辑',this.fourth,()=>this.edit(this.messageField)),Space(8),
           button(recordLabel,this.fourth,voice),Space(8),
-          button('清空',this.fourth,discardDraft),Space(8),
+          button('清空',this.fourth,()=>askRemoval('draft')),Space(8),
           button('发送',this.fourth,submit,true),
         ]),
-        this.caption('确认后存入 Mac，优先插话，队列忙时依次等待。未确认的语音稿保存在手机上。待发有效期 24 小时。',72,3),
+        this.caption('确认后存入目标电脑，优先插话，队列忙时依次等待。未确认的语音稿保存在手机上。待发有效期 24 小时。',72,3),
         this.caption(permission,42),Space(6),
         button('待同步 · 已在电脑核对',this.width,verifiedOnDesktop),Space(24),
       ]).style({padding:{left:12,right:12,top:4,bottom:8}}),
     ]).style({width:Dimension.percent(1),height:this.viewport});
   }
   private async tune(dir?:Direction,delta=0) {
-    if(voiceThread || voiceBusy || submitting || reviewOwner!==undefined || head.calibrating || head.zeroing || motionCheck.busy || learning) {
+    if(voiceThread || voiceBusy || submitting || reviewing || head.calibrating || head.zeroing || motionCheck.busy || learning) {
       this.angleNote.set('请先结束录音、语音确认、校准或检测');return;
     }
     try {
@@ -2558,6 +2917,20 @@ export class MobileScene extends UIScene {
         .onClick(()=>{void this.tune(dir,1);}),
     ]).style({width:this.width,height:56});
   }
+  private jumpChoice(index:number):UI {
+    const jump=jumpOptions[index];
+    return Button({label:jump===1?'不加速':'跳 '+jump+' 个'}).style({
+      width:this.fourth,height:46,fontSize:15,borderRadius:12,
+      backgroundColor:jumpColors[index],textColor:ink,
+    }).onClick(()=>chooseWheelSteps(1,jump));
+  }
+  private wheelChoice(index:number):UI {
+    const n=stepOptions[index];
+    return Button({label:n+' 格'}).style({
+      width:this.fourth,height:46,fontSize:15,borderRadius:12,
+      backgroundColor:stepColors[index],textColor:ink,
+    }).onClick(()=>chooseWheelSteps(n));
+  }
   private fontChoice(index:number):UI {
     const size=bodyModes[index].size;
     return Button({label:String(size)+' px'}).style({
@@ -2575,7 +2948,7 @@ export class MobileScene extends UIScene {
   private lens():UI {
     return Scroll({axis:'vertical',controller:this.lensScroll},[
       Column({},[
-        this.heading('语音输入 · 0.2.31'),
+        this.heading('语音输入 · 0.2.40'),
         Row({},[
           Button({label:'Mac 本地'}).style({width:this.half,height:46,fontSize:15,borderRadius:12,backgroundColor:macColor,textColor:ink}).onClick(()=>chooseEngine(true)),
           Space(8),
@@ -2590,12 +2963,7 @@ export class MobileScene extends UIScene {
         this.caption(limitNote,44),
         button('检测语音',this.width,inspectVoice),
         this.caption(liveInfo,48),
-        this.caption('静音时点头或按下结束。看稿时点头或按下发送，左转取消。',44,2),
-        Button({label:autoReviewLabel}).style({
-          width:this.width,height:46,fontSize:15,borderRadius:12,
-          backgroundColor:autoReviewColor,textColor:ink,
-        }).onClick(toggleReview),
-        this.caption('开启后，完整语音稿将于 5–25 秒后自动发送或插话。左转取消，新建会话仍需确认。',64,3),
+        this.caption('静音时点头或按下结束录音。核对语音稿后，按拨轮、点头或在手机点发送。左转取消。',64,3),
         this.heading('回复显示'),
         Button({label:summaryLabel}).style({
           width:this.width,height:46,fontSize:15,borderRadius:12,
@@ -2616,6 +2984,17 @@ export class MobileScene extends UIScene {
           this.fontChoice(0),Space(8),this.fontChoice(1),Space(8),this.fontChoice(2),Space(8),this.fontChoice(3),
         ]),
         this.caption(fontNote,48,2),Space(8),
+        this.heading('拨轮切换任务'),
+        this.caption('快拨加速 · 同向间隔不超过 0.3 秒',32,1),
+        Row({},[
+          this.jumpChoice(0),Space(8),this.jumpChoice(1),Space(8),this.jumpChoice(2),Space(8),this.jumpChoice(3),
+        ]),
+        this.caption(stepNote,46,2),
+        this.caption('固定格数 · 选择后关闭加速',32,1),
+        Row({},[
+          this.wheelChoice(0),Space(8),this.wheelChoice(1),Space(8),this.wheelChoice(2),Space(8),this.wheelChoice(3),
+        ]),
+        this.caption(wheelInfo,32,1),
         this.heading('头控与校准'),
         this.caption(headInfo,44),
         Text({str:angleText,maxLines:3,gravity:'centerStart'}).style({
@@ -2630,7 +3009,6 @@ export class MobileScene extends UIScene {
           button(controlLabel,this.half,controlHead),Space(8),
           button('校准拨轮',this.half,calibrate),
         ]),Space(8),
-        this.caption(wheelInfo,32,1),
         Row({},[
           button(nodLabel,this.half,()=>changeGesture(true)),Space(8),
           button(tiltLabel,this.half,()=>changeGesture(false)),
@@ -2674,6 +3052,10 @@ export class MobileScene extends UIScene {
       if(event==='recording'||this.tabs.current()===0)this.navigate(1);
     };
     phoneNavigate=follow;
+    const offPhone=appContext.onSceneVisibilityChanged(event=>{
+      if(event.target==='phone' && !event.visible)closeRemoval();
+      if(!lensMounted && event.visible && event.target==='phone')resumeConnection();
+    });
     return Stack({gravity:'topCenter'},[
       Column({},[
       Row({},[
@@ -2687,6 +3069,11 @@ export class MobileScene extends UIScene {
         width:this.width,height:sendHeight,fontSize:16,textColor:ink,backgroundColor:0x125348,borderRadius:12,
       }),
     ]).style({width:Dimension.percent(1),height:Dimension.percent(1),backgroundColor:surface})
-      .onDispose(()=>{if(phoneNavigate===follow){phoneNavigate=undefined;}});
+      .alert({bind:removeOpen,dismissOnOutside:false,inset:20,maskColor:0x99000000,
+        content:Dialog({title:removeTitle,message:removeNote,actions:[
+          {label:'取消',click:closeRemoval},{label:'确认删除',click:approveRemoval},
+        ]}).design({}),
+      })
+      .onDispose(()=>{closeRemoval();offPhone();if(phoneNavigate===follow){phoneNavigate=undefined;}});
   }
 }

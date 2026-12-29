@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Codex iO 0.2.31 distribution helper. See LICENSE (MITNC-1.0).
+# Codex iO 0.2.40 distribution helper. See LICENSE (MITNC-1.0).
 set -eu
 umask 077
 here="${0:A:h}"
@@ -24,7 +24,7 @@ if [[ "$mode" == interactive ]]; then
   node -e 'if(!Object.values(require("node:os").networkInterfaces()).flat().some(x=>x.address===process.argv[1]))process.exit(1)' "$ip" || fail '选定地址当前不在这台 Mac 上。'
   fi
   mkdir -p "$HOME/Downloads"
-  out=$(mktemp -d "$HOME/Downloads/Codex-iO-0.2.31.XXXXXX")
+  out=$(mktemp -d "$HOME/Downloads/Codex-iO-0.2.40.XXXXXX")
 else
   ip="${2:?需要私网 IPv4 地址}"
   out="${3:A}"
@@ -37,7 +37,7 @@ cd "$tmp"
 tar -xzf "$here/Source.tar.gz"
 npm ci --ignore-scripts --no-fund --no-audit
 if [[ -n "$ip" ]];then node configure.mjs "$ip";fi
-rpk=Codex-iO-Mac-0.2.31.rpk
+rpk=Codex-iO-Mac-0.2.40.rpk
 ditto "$here/Codex iO.app" "$out/Codex iO.app"
 cp "$out/Codex iO.app/Contents/Resources/$rpk" "$out/"
 codesign --verify --deep --strict "$out/Codex iO.app"

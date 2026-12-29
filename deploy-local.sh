@@ -18,7 +18,7 @@ mkdir "$R/.bridge"
 cp .bridge/network.json "$R/.bridge/"
 cp -p "$(realpath "$(command -v node)")" "$R/node"
 codesign --verify "$R/node"
-cp shared-codex.mjs mac-outbox.mjs question-replies.mjs request-input.mjs one-page.mjs network.mjs configure.mjs bridge.mjs sensevoice.mjs bridge-server.mjs manifest.json new-chats.mjs operation-store.mjs task-status.mjs mac-identity.mjs wetype-speech.mjs "$R/"
+cp windows-host.mjs shared-codex.mjs mac-outbox.mjs question-replies.mjs request-input.mjs one-page.mjs network.mjs configure.mjs bridge.mjs sensevoice.mjs bridge-server.mjs manifest.json new-chats.mjs operation-store.mjs task-status.mjs mac-identity.mjs wetype-speech.mjs "$R/"
 cp -R node_modules "$R/"
 chmod -R go-rwx "$R"
 "$R/node" -v

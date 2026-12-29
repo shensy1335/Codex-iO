@@ -20,3 +20,7 @@ sensevoice/
 *.png
 .env*
 .npmrc
+
+qa/local/
+!res/app_icon.png
+/developer-public.spki.der

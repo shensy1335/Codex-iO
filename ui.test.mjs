@@ -11,7 +11,7 @@ import { createSpeechHandler } from './wetype-speech.mjs';
 // Exercise the SDK-compiled entry, never a separate implementation of the scenes.
 // The host has no real device or microphone. Only integration cases use loopback WSS.
 import {execFileSync} from 'node:child_process';
-const source=execFileSync('/usr/bin/unzip',['-p','build/Codex-iO-Mac-0.2.31.rpk','main.js'],{encoding:'utf8'});
+const source=execFileSync('/usr/bin/unzip',['-p','build/Codex-iO-Mac-0.2.40.rpk','main.js'],{encoding:'utf8'});
 const endpoint = 'wss://10.1.2.99:7446/codex';
 const pairing = endpoint + '|' + '1'.repeat(64) + '|' + 'a'.repeat(32);
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -38,6 +38,8 @@ async function host(saved = new Map(), bridge, initial = {}) {
   const element = kind => (props, children) => {
     const node = {
       kind, props, styles: {}, events: {},
+      design(){return this;},
+      alert(props){config.modal=props;return this;},
       style(style) { Object.assign(this.styles, style); return this; },
       onClick(fn) { this.click = fn; return this; },
       onEvent(type, fn) { this.events[type] = fn; return this; },
@@ -109,6 +111,7 @@ async function host(saved = new Map(), bridge, initial = {}) {
   }
   const rapp = {
     Buffer, crypto: initial.crypto ?? webcrypto, tls:initial.tls,
+    Dialog:props=>({props,design(){return this;}}),
     audioCapture: {
       capabilities: async () => ({ available: true, sources: [
         { kind: 'phone', sourceId: 'p', channelId: 'voice', sampleRate: 16000, channels: 1, format: 'pcm16' },
@@ -147,11 +150,15 @@ async function host(saved = new Map(), bridge, initial = {}) {
       }
     },
     KeyEvent: class { constructor(code, key, repeat) { Object.assign(this, { code, key, repeat }); } },
-    storage: { remove:async key=>saved.delete(key), get: async key => saved.get(key) ?? (key==='voiceEngine.v1' && !initial.localMic?'rayneo':null), set: async (key, keys) => saved.set(key, keys) },
+    storage: { remove:async key=>saved.delete(key), get: async key => saved.get(key) ?? (initial.firstAudioNotice?null:key==='macAudioNotice.v1'?(initial.consentCert??bridge?.fingerprint??'1'.repeat(64)):key==='rayAudioNotice.v1'?true:null) ?? (key==='voiceEngine.v1' && !initial.localMic?'rayneo':null), set: async (key, keys) => saved.set(key, keys) },
     speechRecognition: speech,
     state(initial) { return { get: () => initial, set: next => { config.updates=(config.updates??0)+1; initial = next; } }; },
     appContext: {
-      isSceneVisible: () => !config.hidden, onSceneVisibilityChanged: fn => {config.visibility=fn;return ()=>{};},
+      isSceneVisible: () => !config.hidden, onSceneVisibilityChanged: fn => {
+        const listeners=config.listeners??=new Set();
+        listeners.add(fn);config.visibility=event=>listeners.forEach(f=>f(event));
+        return ()=>listeners.delete(fn);
+      },
       runScene(Scene, { on }) {
         if(on==='phone' && initial.glassesOnly)return;
         target = on === 'glasses' ? glasses : phone;
@@ -170,8 +177,8 @@ async function host(saved = new Map(), bridge, initial = {}) {
       showKeyboard: async () => { keyboard.push('show'); return config.keyboard; },
     }),
     scrollController: () => ({scrollTo(y){this.offset=y;},scrollToEnd(){this.offset='end';}}),
-    scanner: { scan: async () => config.scan }, clipboard: { read: async () => config.paste },
-    webSocketTrust: { authorize: async ({ url, certificateSha256 }) => {
+    scanner: { scan: async () => {if(config.scanDenied)throw Error('denied');return config.scan} }, clipboard: { read: async () => {if(config.pasteDenied)throw Error('denied');return config.paste} },
+    webSocketTrust: { revoke:async()=>{config.revocations=(config.revocations||0)+1;await config.onRevoke?.();}, authorize: async ({ url, certificateSha256 }) => {
       if(bridge)assert.equal(certificateSha256,bridge.fingerprint);
       if(config.onGrant)await config.onGrant(url,certificateSha256);
       authorizations.push(url);
@@ -192,6 +199,13 @@ async function host(saved = new Map(), bridge, initial = {}) {
   const fields = phone.filter(el => el.kind === 'TextField');
   const texts = nodes => nodes.filter(el => el.kind === 'Text').map(el => value(el.props.str)).join('\n');
   async function press(label) {
+    if(config.modal?.bind.get()){
+      const content=config.modal.content;
+      const dialog=typeof content==='function'?content():content;
+      const action=dialog.props.actions.find(a=>a.label===label);
+      assert.ok(action,'请先处理确认窗口 '+label);
+      action.click();await flush();return;
+    }
     const button = phone.find(el => value(el.props.label) === label);
     assert.ok(button, '缺少手机按钮 ' + label);
     button.click();
@@ -360,7 +374,7 @@ test('手输草稿锁定原任务，清空后可以切换', async () => {
   await app.press('发送');
   assert.deepEqual(app.sends(), [['a', '任务甲草稿']]);
   await app.type('临时内容');
-  await app.press('清空');
+  await app.press('清空');await app.press('确认删除');
   await app.right();
   assert.match(app.hud(), /任务乙/);
 });
@@ -555,7 +569,7 @@ test('重连列表缺失草稿的原任务时不可改投，清空后恢复浏�
   await app.press('发送');
   await app.click();
   assert.deepEqual(app.sends(), []);
-  await app.press('清空');
+  await app.press('清空');await app.press('确认删除');
   assert.match(app.hud(), /任务乙/);
   assert.deepEqual(app.sends(), []);
 });
@@ -870,7 +884,7 @@ test('全链路模拟 · 真实 WSS 投递原会话队列，桌面取走后依�
   assert.deepEqual([...app.config.audioSources].map(s => s.kind), ['glasses']);
   app.config.frame({ ...app.config.audioSources[0], bytes: [...samples], epoch: 7 });
   await app.click();
-  await settled(/秒后发送/);
+  await settled(/按下(?:排队|发送)/);
   assert.match(app.mobile(),/原会话权限/);
   assert.equal(converted, 1);
   assert.deepEqual(app.starts, []);
@@ -1173,12 +1187,14 @@ test('Mac 熄屏设置损坏回退 30 秒，保存失败仍在本次生效',asyn
   assert.match(app.mobile(),/熄屏时间仅本次生效/);
   await app.fire(60000);assert.equal(app.hud(),'');
 });
-test('Mac 短熄屏时间不会截断长语音稿，发送后恢复原时长',async()=>{
+test('Mac 短熄屏保留长语音稿，唤醒不提交，确认发送后恢复原时长',async()=>{
   const text='字'.repeat(124);
   const app=await simulatedVoice(text,new Map([['lensIdleSeconds.v1',10]]));
   await app.click();app.say();await app.pause();
-  assert.ok(![...app.intervals.values()].some(t=>t.ms===10000));
-  await app.seconds(25);
+  await app.fire(10000);assert.equal(app.hud(),'');
+  await countFor(app,35);assert.deepEqual(writes(app),[]);
+  await app.click();assert.equal(wakeDraft(app),text);assert.deepEqual(writes(app),[]);
+  app.config.clock+=500;await app.click();
   assert.deepEqual(app.sends(),[['a',text]]);
   await app.fire(10000);assert.equal(app.hud(),'');
 });
@@ -1267,12 +1283,12 @@ test('Mac 运行按轮计时，每秒本地刷新，切换、结束及排队清�
   assert.doesNotMatch(app.hud(),/17:03/);
 });
 
-async function simulatedVoice(text='测试说话', saved) {
+async function simulatedVoice(text='测试说话', saved, createAvailable=false) {
   const app=await host(saved);
   app.config.clock=100000;
   app.config.intercept=(r,reply)=>{
     let result;
-    if(r.op==='pair')result={desktopSpeech:true,delivery:'queue'};
+    if(r.op==='pair')result={desktopSpeech:true,delivery:'queue',createAvailable};
     assert.notEqual(r.op,'speech');
     if(r.op==='read')result={messages:[],task:'completed',queueAvailable:true};
     if(r.op==='send')result={queued:true,queuedSubmissionId:'fake'};
@@ -1282,7 +1298,6 @@ async function simulatedVoice(text='测试说话', saved) {
   await app.connect();
   app.say=()=>{assert.equal(app.starts.at(-1),'glasses');app.config.transcript=text;};
   app.pause=async(ms=1200)=>{app.config.clock+=ms;await app.click();};
-  app.seconds=async n=>{for(let i=0;i<n;i++){app.config.clock+=1000;await app.fire(1000);}};
   return app;
 }
 
@@ -1296,21 +1311,21 @@ test('Mac 休眠按下先唤醒，再按录音，无帧及直流均按设置的�
   assert.deepEqual(writes(app),[]);
  }
 });
-test('Mac 15 秒静音结束后倒计时只发一次',async()=>{
+test('Mac 15 秒静音结束后等待不提交，按下只发一次',async()=>{
  const app=await localHost();await app.click();app.feed(spoken(4800));await flush();await app.advance(15000);
- assert.match(app.hud(),/5 秒后发送/);await countFor(app,4);assert.deepEqual(writes(app),[]);
- await countFor(app,2);expectWrite(app,'send','a','整段终稿');
+ assert.match(app.hud(),/按下(?:排队|发送)/);await countFor(app,4);assert.deepEqual(writes(app),[]);
+ await countFor(app,31);assert.deepEqual(writes(app),[]);await app.click();expectWrite(app,'send','a','整段终稿');
 });
-test('Mac 按下立即发，左转撤销，编辑、断开、隐藏和计时中断均使旧回调失效',async()=>{
+test('Mac 按下立即发，左转撤销，编辑、断开、隐藏和时钟跳变均不会自动提交',async()=>{
   for(const action of ['click','left','edit','drop','hide','stall']){
     const app=await simulatedVoice();
     await app.click();app.say();await app.pause();
-    const old=[...app.intervals.values()].find(t=>t.ms===1000).fn;
+  assert.ok(![...app.intervals.values()].some(t=>t.ms===1000));
     if(action==='edit')await app.type('编辑');
     else if(action==='hide'){app.config.hidden=true;app.config.visibility({target:'glasses',visible:false});}
-    else if(action==='stall'){app.config.clock+=3456;old();}
+    else if(action==='stall'){app.config.clock+=3456;}
     else await app[action]();
-    app.config.clock+=1000;old();await flush();
+    app.config.clock+=1000;await flush();
     assert.equal(writes(app).length,action==='click'?1:0);
     assert.ok(![...app.intervals.values()].some(t=>t.ms===1000));
   }
@@ -1330,8 +1345,8 @@ async function skipFineSteps(app) {
   await app.press('跳过本步');
 }
 
-async function calibrated(raw,sign=1,saved) {
-  const app=await simulatedVoice('测试说话',saved);
+async function calibrated(raw,sign=1,saved,createAvailable=false) {
+  const app=await simulatedVoice('测试说话',saved,createAvailable);
   app.config.raw=raw;
   await app.press('校准头控');
   app.hold=(angle,n,rate=0)=>{
@@ -1689,7 +1704,7 @@ test('Mac 左歪上一个右歪下一个，短抖不动，保持只切一次，�
     assert.deepEqual(writes(app),[]);
   }
 });
-test('Mac 歪头不会改变休眠、录音、语音倒计时、编辑和试用期间的任务',async()=>{
+test('Mac 歪头不会改变休眠、录音、语音确认、编辑和试用期间的任务',async()=>{
   const app=await calibrated(true);
   await app.fire(30000);
   lean(app,-14);await flush();assert.equal(app.hud(),'');
@@ -1715,18 +1730,19 @@ test('Mac 轻点头按看稿姿势相对 7 度回正发送，未回正、噪声�
   app.hold(-4,5);await flush();
   assert.deepEqual(app.sends(),[['a','测试说话']]);
 });
-test('Mac 点头关闭后重启保持，点头不执行，自动发送和按下不受影响',async()=>{
+test('Mac 点头关闭后重启保持，点头不执行，手机确认和按下不受影响',async()=>{
   const saved=new Map([['headProfile.v1',{flat:[0,0,1],up:[Math.sin(Math.PI/9),0,Math.cos(Math.PI/9)],left:0,frame:'motion'}]]);
   const setup=await host(saved);
   await setup.press('点头确认 · 开');
   assert.equal(saved.get('gestureSettings.v1').nod,false);
-  for(const auto of [true,false]) {
+  for(const byPhone of [true,false]) {
     const app=await simulatedVoice('设置验证',saved);
     await app.click();app.say();await app.pause();
     assert.doesNotMatch(app.hud(),/点头\/按下发/);
     for(const angle of [0,0,-12,-12,0]){app.config.clock+=250;app.config.motion({acceleration:pose(angle)});}
     await flush();assert.deepEqual(writes(app),[]);
-    if(auto)await app.seconds(4);else await app.click();
+    await countFor(app,32);assert.deepEqual(writes(app),[]);
+    if(byPhone)await app.press('发送');else await app.click();
     assert.deepEqual(app.sends(),[['a','设置验证']]);
   }
 });
@@ -1755,7 +1771,7 @@ test('Mac 扫一次配对后冷启动自动连接，只保存专用凭据，断�
   await second.press('断开');await second.press('重连');await second.reopen();
   assert.equal(second.connections.length,2);
   assert.deepEqual(second.authorizations,[url]);
-  await second.press('忘记配对');
+  await second.press('忘记配对');await second.press('确认删除');
   assert.equal(second.requests.at(-1).op,'forgetDevice');
   assert.equal(saved.has('macDevice.v1'),false);
   const third=await host(saved);
@@ -1765,7 +1781,7 @@ test('Mac 非本机地址、无效配对、坏记录绝不自动连接或持久�
   const saved=new Map([['macDevice.v1',{url:'wss://203.0.113.7:7446/codex',certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}]]);
   const app=await host(saved);
   assert.deepEqual(app.connections,[]);
-  await app.press('忘记配对');
+  await app.press('忘记配对');await app.press('确认删除');
   await app.connect();
   assert.equal(saved.has('macDevice.v1'),false);
 });
@@ -2040,7 +2056,7 @@ test('Mac 抬头开关屏 · 亮屏时抬头熄屏，保持和单帧回弹不闪
   assert.equal(app.config.audioSources,undefined);assert.deepEqual(writes(app),[]);
  }
 });
-test('Mac 抬头开关屏 · 不打断录音，熄屏保留语音稿并取消自动发送，唤醒不提交',async()=>{
+test('Mac 抬头开关屏 · 不打断录音，熄屏保留语音稿，唤醒不提交',async()=>{
  const app=await calibrated(true);
  await app.click();app.hold(22,12);
  assert.match(app.hud(),/录音中/);
@@ -2158,12 +2174,12 @@ test('Mac 手动归零 · 取消、超时、隐藏后旧回调不生效，重新
  await app.press('试头控');hold(8,2);assert.match(app.hud(),/[抬低]头 0.0°/);
  assert.deepEqual(writes(app),[]);
 });
-test('Mac 归零期间按下仍能说话，录音和倒计时不允许重设零点',async()=>{
+test('Mac 归零期间按下仍能说话，录音和看稿时不允许重设零点',async()=>{
  const app=await simulatedVoice('短句',new Map([['headProfile.v1',{...savedProfile(),frame:'motion',left:0}]]));
  assert.match(app.hud(),/姿态归零/);await app.click();
  assert.match(app.hud(),/录音中/);await app.press('重新归零');
  assert.doesNotMatch(app.hud(),/姿态归零/);app.say();await app.pause();await app.press('重新归零');
- assert.match(app.hud(),/秒后发送/);await app.left();
+ assert.match(app.hud(),/按下(?:排队|发送)/);await app.left();
  assert.deepEqual(writes(app),[]);
 });
 
@@ -2400,18 +2416,15 @@ async function steeringApp(options={}) {
     await app.click();
     cfg.frame({...cfg.audioSources[0],epoch:7,bytes:[...spoken()]});
   };
-  app.seconds=async n=>{for(let i=0;i<n;i++){cfg.clock+=1000;await app.fire(1000);}};
   return app;
 }
-test('Mac 插话 · 语音倒计时、拨轮及手机发送指向同一轮，不挤占已排队消息',async()=>{
-  for(const method of ['auto','click','phone']){
+test('Mac 插话 · 等待后按下、即时按下及手机发送指向同一轮，不挤占已排队消息',async()=>{
+  for(const method of ['wait','click','phone']){
     const app=await steeringApp({pending:true});
     await app.press('眼镜');await app.start();assert.equal(app.active(),1);
-    await app.click();assert.match(app.hud(),/5 秒后插话/);
-    await app.seconds(4);assert.deepEqual(writes(app),[]);
-    if(method==='auto')await app.seconds(1);
-    else if(method==='click')await app.click();
-    else await app.press('发送');
+    await app.click();assert.match(app.hud(),/按下插话/);
+    await countFor(app,method==='wait'?32:4);assert.deepEqual(writes(app),[]);
+    if(method==='phone')await app.press('发送');else await app.click();
     assert.equal(writes(app).length,1);
     const r=writes(app)[0];
     assert.deepEqual([r.op,r.delivery,r.threadId,r.expectedTurnId,r.text],['steer','steer','a','round-1','请检查']);
@@ -2423,7 +2436,7 @@ test('Mac 插话 · 语音倒计时、拨轮及手机发送指向同一轮，不
     assert.equal(writes(app)[1].op,'steer');
   }
 });
-test('Mac 插话 · 换轮、结束和审批不降级，离开会话页暂停倒计时，左转取消',async()=>{
+test('Mac 插话 · 换轮、结束和审批不降级，离开会话页保留草稿，左转取消',async()=>{
   for(const change of ['during','review','completed','approval','cancel','leave']){
     const app=await steeringApp();
     await app.start();
@@ -2464,7 +2477,7 @@ test('Mac 插话 · 无法直接插话时显示将排队，左转撤销不投递
     return prior(r,reply);
   };
   await app.tick();await app.start();await app.click();
-  assert.match(app.hud(),/将排队.*5 秒/);
+  assert.match(app.hud(),/将排队.*按下确认/);
   assert.equal(value(app.fields[1].props.bind),'请检查');
   await app.left();await countFor(app,8);assert.deepEqual(writes(app),[]);
 });
@@ -2612,7 +2625,7 @@ async function wakeSay(app,text) {
   app.config.transcript=text;
   await app.complete();
 }
-test('单次录音 · 桌面识别开或关都只用眼镜，手动结束后按稿长倒计时，左转取消',async()=>{
+test('单次录音 · 桌面识别开或关都只用眼镜，手动结束后等待确认，左转取消',async()=>{
   for(const desktopSpeech of [false,true]) {
     const app=await wakeHost({desktopSpeech});
     app.config.transcript=wakeQuery;
@@ -2621,7 +2634,7 @@ test('单次录音 · 桌面识别开或关都只用眼镜，手动结束后按�
     assert.deepEqual(app.starts,['glasses']);
     assert.deepEqual(app.finishes,['mic-1']);
     assert.equal(wakeDraft(app),wakeQuery);
-    assert.match(app.hud(),/秒后发送/);
+    assert.match(app.hud(),/按下(?:排队|发送)/);
     await app.left();
     assert.equal(wakeDraft(app),'');
     await app.right();
@@ -2630,7 +2643,7 @@ test('单次录音 · 桌面识别开或关都只用眼镜，手动结束后按�
   }
 });
 
-test('单次录音 · 运行中口述倒计时期间可立即插话，确认前轮次改变不得转为排队',async()=>{
+test('单次录音 · 运行中看稿期间可立即插话，确认前轮次改变不得转为排队',async()=>{
   for(const changed of [false,true]){
     const app=await wakeHost({task:'running'});
     await app.click();
@@ -2887,7 +2900,7 @@ test('单次录音 · 旧续录偏好不生效，提前结束时只取一次稿�
  await app.click();await wakeSay(app,'只有一句');
  assert.deepEqual(app.starts,['glasses']);assert.equal(wakeDraft(app),'只有一句');
  assert.equal(app.config.results.size,0);
- assert.match(app.hud(),/秒后发送/);await app.click();expectWrite(app,'send','a','只有一句');
+ assert.match(app.hud(),/按下(?:排队|发送)/);await app.click();expectWrite(app,'send','a','只有一句');
  assert.equal(app.starts.length,1);
 });
 test('单次录音 · 5、10、15、20 秒固定上限持久化，多次出字不重置倒计时',async()=>{
@@ -2906,7 +2919,7 @@ test('单次录音 · 5、10、15、20 秒固定上限持久化，多次出字�
    }
    app.config.transcript='最终字句';await transitionFire(app,n*1000,1000);
    assert.equal(wakeDraft(app),'最终字句');assert.deepEqual(app.starts,['glasses']);assert.deepEqual(app.finishes,['mic-1']);
-   assert.match(app.hud(),/5 秒后发送/);assert.doesNotMatch(app.hud(),/秒后停止/);
+   assert.match(app.hud(),/按下(?:排队|发送)/);assert.doesNotMatch(app.hud(),/秒后停止/);
    await app.left();wakeStopped(app);
  }
 });
@@ -2925,7 +2938,7 @@ test('单次录音 · 流式修订按段替换，手机镜片同时刷新，快�
  assert.equal(wakeDraft(app),'');assert.equal(app.finishes.length,0);wakeNoSend(app);
  await app.tick();assert.match(app.hud(),/新稿后段/);
  await wakeSay(app,'校正终稿');assert.equal(wakeDraft(app),'校正终稿');assert.doesNotMatch(app.mobile(),/新稿后段/);
- await countFor(app,6);expectWrite(app,'send','a','校正终稿');
+ await countFor(app,6);wakeNoSend(app);await app.click();expectWrite(app,'send','a','校正终稿');
  assert.doesNotMatch(JSON.stringify([app.requests,[...saved]]),/新稿|后段|旧稿/);
 });
 test('单次录音 · 整段识别明确提示限制，无中间稿时不模拟文字',async()=>{
@@ -2969,15 +2982,13 @@ test('单次录音 · 只看状态时也能看实时尾部，结束即恢复，�
 test('单次录音 · 右转头录音，出稿后右转头不追加，点头仅提交最终稿一次',async()=>{
  const app=await calibrated(true);app.hold(0,40);app.shake(-1);await flush();
  assert.equal(app.starts.length,1);await wakeSay(app,'头控确认');
- // Run the review timer as the IMU clock advances. Skipping more than 2.6s
- // deliberately cancels confirmation to protect a suspended app.
- app.hold(0,25);await app.fire(1000);app.hold(0,15);app.shake(-1);await flush();assert.equal(app.starts.length,1);wakeNoSend(app);
- await app.fire(1000);app.hold(0,25);await app.fire(1000);
+ app.hold(0,40);app.shake(-1);await flush();assert.equal(app.starts.length,1);wakeNoSend(app);
+ app.hold(0,25);await countFor(app,8);wakeNoSend(app);
  app.hold(0,15);app.hold(-12,6);app.hold(0,10);await flush();
  assert.deepEqual(app.sends(),[['a','头控确认']]);
 });
 async function localHost({wrong=false,differentMac=false,format,real,available=true,task='completed',saved=new Map(),state,receipt,createAvailable=false,macOutbox=false}={}){
- const app=await host(saved,undefined,{clock:100000,localMic:true});
+ const app=await host(saved,undefined,{clock:100000,localMic:true,consentCert:(differentMac?'3':'2').repeat(64)});
  app.config.voiceState=state;
  const ip='10.8.7.6',cert=(differentMac?'3':'2').repeat(64);
  if(wrong)app.config.onGrant=()=>{throw {code:'TLS_ERROR'};};
@@ -3042,7 +3053,7 @@ test('单次录音 · 本地采用 48 kHz 双声道眼镜，转为 16 kHz 单声
  const rpc=app.requests.filter(r=>r.op==='speech');
  assert.equal(rpc[0].sampleRate,16000);
  assert.equal(rpc.filter(r=>r.action==='chunk').reduce((n,r)=>n+Buffer.from(r.pcm,'base64').length,0),32000);
- assert.match(app.hud(),/秒后插话/);await countFor(app,5);
+ assert.match(app.hud(),/按下插话/);await countFor(app,35);assert.deepEqual(writes(app),[]);await app.click();
  assert.equal(writes(app).length,1);assert.equal(writes(app)[0].expectedTurnId,'turn-a');
 });
 test('单次录音 · 本地取消、退后台、断线均停止采集，延迟回调不生成草稿',async()=>{
@@ -3109,15 +3120,15 @@ const popupText=app=>value(app.glasses.find(n=>n.kind==='Stack').children.at(-1)
 async function localSentence(app){
  await app.click();app.feed(spoken(4800));await flush();await app.click();
 }
-test('单次录音 · 无法插话会提前提示，倒计时或立即排队，左转取消',async()=>{
- for(const method of ['timer','wheel','cancel']){
+test('单次录音 · 无法插话会提前提示，手机或拨轮确认后排队，左转取消',async()=>{
+ for(const method of ['phone','wheel','cancel']){
   const saved=new Map(),app=await queuedHost(saved);
   assert.match(app.hud(),/无法插话 · 将排队/);
   await localSentence(app);
-  assert.match(app.hud(),/将排队 · 5 秒/);
+  assert.match(app.hud(),/将排队 · 按下确认/);
   assert.equal(saved.get('pendingSpeech.v1').text,'整段终稿');
-  await countFor(app,4);assert.deepEqual(writes(app),[]);
-  if(method==='wheel')await app.click();else if(method==='cancel')await app.left();
+  await countFor(app,32);assert.deepEqual(writes(app),[]);
+  if(method==='wheel')await app.click();else if(method==='cancel')await app.left();else await app.press('发送');
   await countFor(app,7);
   assert.ok(!saved.has('pendingSpeech.v1'));
   if(method==='cancel'){assert.deepEqual(writes(app),[]);continue;}
@@ -3143,7 +3154,7 @@ test('单次录音 · 优先插话，明确拒绝才改排队，未知、过期�
    }
    return normal(r,reply);
   };
-  await localSentence(app);await countFor(app,6);await flush();
+  await localSentence(app);await countFor(app,32);assert.deepEqual(writes(app),[]);await app.click();await flush();
   assert.deepEqual(writes(app).map(x=>x.op),action==='reject'?['steer','send']:['steer']);
   if(action==='steer'){assert.match(popupText(app),/发送成功 · 已插话/);continue;}
   if(action==='reject'){assert.equal(popupText(app),'现在正在排队');assert.notEqual(writes(app)[0].operationId,writes(app)[1].operationId);continue;}
@@ -3162,7 +3173,7 @@ test('单次录音 · 队列已占用或发出失败保留一份文字，重启�
     if(r.op==='send'){reply({error:'已有消息排队，请等桌面端接收'});return true;}
     return normal(r,reply);
   };
-  await localSentence(app);await countFor(app,6);
+  await localSentence(app);await countFor(app,32);assert.deepEqual(writes(app),[]);await app.click();
   assert.equal(writes(app).length,pending?0:1);assert.equal(wakeDraft(app),'整段终稿');
   if(!pending)assert.match(popupText(app),/发送失败/);
   const cached=saved.get('pendingSpeech.v1');
@@ -3220,7 +3231,7 @@ async function durableHost(state={},saved=new Map(),macState='waiting'){
  app.outgoing=()=>app.requests.filter(r=>['send','steer','deliver','answer'].includes(r.op));
  return app;
 }
-test('单次录音 · 录制前空闲，录音中或看稿时启动任务，刷新倒计时并保留原文',async()=>{
+test('单次录音 · 录制前空闲，录音中或看稿时启动任务，更新确认提示并保留原文',async()=>{
  for(const phase of ['record','review','wire']){
   const saved=new Map(),app=await durableHost({},saved);
   await app.click();app.feed(spoken(4800));await flush();
@@ -3230,7 +3241,7 @@ test('单次录音 · 录制前空闲，录音中或看稿时启动任务，刷�
   if(phase==='record')await app.click();
   assert.doesNotMatch(app.hud(),/清空后重新输入/);
   if(phase!=='wire'){assert.match(app.hud(),/将排队/);await countFor(app,4);assert.equal(app.outgoing().length,0);}
-  await countFor(app,1);
+  await countFor(app,32);assert.equal(app.outgoing().length,0);await app.click();
   assert.equal(app.outgoing().length,1);const r=app.outgoing()[0];
   assert.deepEqual([r.op,r.threadId,r.text,r.confirmed],['deliver','a','整段终稿',true]);
   assert.equal(r.expectedTurnId,phase==='wire'?undefined:'new');
@@ -3463,11 +3474,11 @@ async function nodApp30(state={},saved=gestureSaved()){
  samplePitch(app,...Array(18).fill(0));await flush();
  return app;
 }
-test('单次录音 · 关闭或暂停倒计时后点头可确认，连按不会再发或开麦',async()=>{
- for(const pause of [true,false]){
-  const saved=gestureSaved();if(!pause)saved.set('voiceAutoReview.v1',false);
+test('单次录音 · 旧版自动发送设置不生效，点头可确认，连按不会再发或开麦',async()=>{
+ for(const legacy of [true,false]){
+  const saved=gestureSaved();saved.set('voiceAutoReview.v1',legacy);
   const app=await nodApp30({task:'running'},saved);
-  await localSentence(app);if(pause)await app.press('倒计时自动发送 · 开');
+  await localSentence(app);assert.equal(wakeControl(app,'倒计时自动发送 · 开'),undefined);
   await countFor(app,10);assert.equal(app.outgoing().length,0);assert.match(app.hud(),/点头/);
   await nod28(app);await app.click();assert.deepEqual(app.outgoing().map(r=>r.op),['deliver']);
   assert.equal(app.outgoing()[0].expectedTurnId,'turn-a');assert.deepEqual(app.audioActions(),['start','finish']);
@@ -3642,25 +3653,28 @@ async function countFor(app,n) {
    await flush();
  }
 }
-test('单次录音 · 出稿按字数倒计时 5 到 25 秒，计时结束单发',async()=>{
+test('单次录音 · 不同长度语音稿超过旧时限后仍等待确认，翻页后按下只发一次',async()=>{
  for(const [text,n] of [['短句',5],['1234567890123456',8],['很长'.repeat(62),25]]){
   const app=await wakeHost();
   await app.click();app.config.transcript=text;await app.click();
-  assert.ok(app.hud().includes(n+' 秒后发送'),app.hud());
-  const old=[...app.intervals.values()].find(t=>t.ms===1000).fn;
-  await countFor(app,n-1);wakeNoSend(app);assert.match(app.hud(),/1 秒后发送/);
-  await countFor(app,1);old();await flush();expectWrite(app,'send','a',text);
+  assert.match(app.hud(),/按下(?:排队|发送)/);
+  assert.ok(![...app.intervals.values()].some(t=>t.ms===1000));
+  await countFor(app,n);wakeNoSend(app);await countFor(app,32);wakeNoSend(app);
+  if(n===25){await app.right();wakeNoSend(app);}
+  assert.equal(wakeDraft(app),text);
+  await app.click();await countFor(app,n);expectWrite(app,'send','a',text);
  }
 });
-test('单次录音 · 出稿倒计时运行中只插话原轮次，原轮次变化不误投',async()=>{
+test('单次录音 · 确认后只插话原轮次，原轮次变化不误投',async()=>{
  for(const action of ['normal','other','end']){
   const app=await wakeHost({task:'running'});await app.click();
   app.config.transcript='补充';await app.click();
-  assert.match(app.hud(),/5 秒后插话/);await countFor(app,4);wakeNoSend(app);
+  assert.match(app.hud(),/按下插话/);await countFor(app,4);wakeNoSend(app);
   if(action==='other')app.config.latest='turn-b';
   if(action==='end')app.config.task='completed';
   await app.tick();await countFor(app,3);
-  if(action==='normal'){
+  wakeNoSend(app);if(action==='normal'){
+   await app.click();
    assert.equal(writes(app).length,1);assert.equal(writes(app)[0].op,'steer');
    assert.equal(writes(app)[0].expectedTurnId,'turn-a');
   } else {wakeNoSend(app);assert.equal(wakeDraft(app),'补充');}
@@ -3669,26 +3683,30 @@ test('单次录音 · 出稿倒计时运行中只插话原轮次，原轮次变�
 test('单次录音 · 断线或中断不补发，左转取消、按下立即发、草稿编辑防重',async()=>{
  for(const action of ['click','left','edit','drop','hide','stall','sleep','change','approval']){
   const app=await wakeHost({saved:new Map([['manualAppend.v1',false]])});await app.click();app.config.transcript='你好';await app.click();
-  const old=[...app.intervals.values()].find(t=>t.ms===1000).fn;
+  assert.ok(![...app.intervals.values()].some(t=>t.ms===1000));
   await countFor(app,4);wakeNoSend(app);
   if(action==='edit')await app.type('手机编辑');
   else if(action==='hide'){app.config.hidden=true;app.config.visibility({target:'glasses',visible:false});}
-  else if(action==='stall'){app.config.clock+=3200;old();}
+  else if(action==='stall'){app.config.clock+=3200;}
   else if(action==='sleep'){await app.press('休眠');}
   else if(action==='change'){app.config.latest='turn-b';await app.tick();}
   else if(action==='approval'){app.config.task='approval';await app.tick();}
   else await app[action]();
-  app.config.clock+=1000;old();await flush();await countFor(app,6);
+  app.config.clock+=1000;await flush();await countFor(app,6);
   assert.equal(writes(app).length,action==='click'?1:0,action);
   assert.ok(![...app.intervals.values()].some(t=>t.ms===1000),action);
  }
 });
-test('单次录音 · 自动发送独立开关跨重启保存，关闭后只能主动确认',async()=>{
- const saved=new Map(),first=await wakeHost({saved});
- await first.press('倒计时自动发送 · 开');assert.equal(saved.get('voiceAutoReview.v1'),false);
- const app=await wakeHost({saved});await app.click();app.config.transcript='手动确认';await app.click();
- assert.doesNotMatch(app.hud(),/秒后发送/);await countFor(app,32);wakeNoSend(app);
- await app.press('发送');expectWrite(app,'send','a','手动确认');
+test('单次录音 · 隐藏自动发送设置，旧版开关及默认值均不能绕过明确确认',async()=>{
+ for(const legacy of [true,false,undefined]){
+  const saved=new Map();if(legacy!==undefined)saved.set('voiceAutoReview.v1',legacy);
+  const app=await wakeHost({saved});
+  assert.ok(!app.phone.some(n=>n.kind==='Button' && String(value(n.props.label)).includes('自动发送')));
+  await app.click();app.config.transcript='手动确认';await app.click();
+  assert.doesNotMatch(app.hud(),/秒后发送/);await countFor(app,32);wakeNoSend(app);
+  await app.press('发送');expectWrite(app,'send','a','手动确认');
+  assert.equal(saved.get('voiceAutoReview.v1'),legacy);
+ }
 });
 test('单次录音 · 空闲会话在录制时换轮，仅保留草稿不自动发',async()=>{
  const app=await wakeHost();await app.click();app.config.latest='turn-b';await app.tick();
@@ -3712,4 +3730,970 @@ test('收起保护 · 录音中提示问题不会提前开计时器或者打断�
  for(let i=0;i<3;i++){await app.tick();assert.ok(!transitionTimers(app).includes(8000));}
  assert.deepEqual(app.audioActions(),['start']);await app.click();assert.match(app.hud(),/只读/);
  assert.deepEqual(app.audioActions(),['start','finish']);assert.deepEqual(app.outgoing(),[]);
+});
+
+test('稳定性 · 小米切页、键盘伸缩与任务刷新交错 100 轮，保留草稿和滚动区域', async () => {
+  const app = await host(undefined, undefined, {lazy:true});
+  await app.connect();
+  const field = app.phone.find(n => n.page === 1 && n.kind === 'TextField');
+  field.props.bind.set('测试草稿，不投递');
+  field.events.textChange({});
+  for (const tab of ['眼镜','连接','会话']) await app.press(tab);
+  const nodes = app.phone.length;
+  for (let i = 0; i < 100; i++) {
+    field.events.focusChange({data:{focused:true}});
+    app.resize(393, 365);
+    await app.tick();
+    field.events.focusChange({data:{focused:false}});
+    app.resize(393, 846);
+    for (const tab of ['眼镜','连接','会话']) await app.press(tab);
+    const scroll = app.phone.filter(n => n.kind === 'Scroll' && n.page === app.active());
+    assert.equal(scroll.length, 1);
+    assert.equal(value(scroll[0].styles.height), 846 - 62);
+    assert.equal(value(field.props.bind), '测试草稿，不投递');
+    assert.equal(app.phone.length, nodes);
+  }
+  assert.deepEqual(writes(app), []);
+});
+
+test('稳定性 · 连续断线重连 50 轮，恢复后拨轮可用，配对授权和轮询不叠加', async () => {
+  const saved = new Map([['macDevice.v1',{url:endpoint,certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}]]);
+  const app = await host(saved, undefined, {glassesOnly:true});
+  await app.reopen();
+  for (let i = 0; i < 50; i++) {
+    app.drop();
+    for (const visible of [false,true]) app.config.visibility({target:'glasses',visible});
+    await flush();
+    await app.reopen();
+    await app.tick();
+    assert.equal(app.timeouts.size, 0);
+    assert.equal(app.connections.length, i + 2);
+  }
+  assert.equal(app.authorizations.length, 1);
+  await app.right();
+  assert.match(app.hud(), /任务乙/);
+  assert.deepEqual(writes(app), []);
+});
+
+test('稳定性 · 录音换代后旧帧抵达，新录音只接受本次帧，取消不提交', async () => {
+  const app = await localHost();
+  for (let i = 0; i < 20; i++) {
+    await app.click();
+    const previous = app.config.frame;
+    const frame = {...app.config.audioSources[0],epoch:7,bytes:[...spoken()]};
+    await app.left();
+    assert.equal(app.config.frame, undefined);
+    app.config.clock += 1000;
+    await app.click();
+    assert.equal(typeof app.config.frame, 'function');
+    const count = app.requests.length;
+    previous(frame);
+    await flush();
+    assert.equal(app.requests.length, count);
+    app.feed(spoken(4800));
+    await flush();
+    await app.left();
+    app.config.clock += 1000;
+    assert.equal(app.config.frame, undefined);
+    assert.equal(wakeDraft(app), '');
+    assert.deepEqual(writes(app), []);
+  }
+});
+
+if (process.env.QA_SPEECH_FIXTURES) {
+  test('实包音频 · 连续停顿 12 秒和 10 秒，预览出现、终稿顺序正确、全程无提交', {timeout:90000}, async t => {
+    const {EventEmitter} = await import('node:events');
+    const {createSenseVoice} = await import('./sensevoice.mjs');
+    const engine = createSenseVoice(process.env.SENSE_TEST_DIR);
+    t.after(() => engine.close());
+    const socket = new EventEmitter();
+    const handler = createSpeechHandler(engine);
+    const app = await localHost({real:request=>handler(request,socket)});
+    const first = await readFile(process.env.QA_SPEECH_FIXTURES+'/first.pcm');
+    const last = await readFile(process.env.QA_SPEECH_FIXTURES+'/last.pcm');
+    const silence = seconds => Buffer.alloc(32000*seconds);
+    const pcm = Buffer.concat([first, silence(12), last, silence(10), first, silence(16)]);
+    let preview = false;
+    await app.click();
+    for (let offset = 0; offset < pcm.length; offset += 3200) {
+      app.feed(pcm.subarray(offset,offset+3200));
+      await delay(100);
+      if (transitionTimers(app).includes(100)) await transitionFire(app,100,0);
+      if (/第[一1]/.test(hudRows(app).join(''))) preview = true;
+      await app.advance(100);
+      if (app.audioActions().includes('finish')) {
+        assert.ok(offset >= pcm.length-32000*2, '第三句结束后过早关麦');
+        break;
+      }
+    }
+    for (let i=0; i<100 && !wakeDraft(app); i++) await delay(50);
+    assert.ok(preview);
+    assert.match(wakeDraft(app), /第[一1].*第[二2].*第[一1]/);
+    assert.deepEqual(app.audioActions(), ['start','finish']);
+    assert.deepEqual(writes(app), []);
+    assert.equal(app.config.frame, undefined);
+    await app.left();
+    assert.equal(wakeDraft(app), '');
+  });
+}
+
+test('任务零号 · 01 左转进入 00，空页右转返回 01，不能生成空任务', async () => {
+  const app = await pairedQueue();
+  await app.left();
+  for (const screen of [app.hud(), app.mobile()]) {
+    assert.match(screen, /任务 00 \/ 02/);
+    assert.match(screen, /新建任务/);
+    assert.match(screen, /工程甲/);
+    assert.doesNotMatch(screen, /reply-a/);
+  }
+  await app.tick();
+  await app.right();
+  await app.tick();
+  assert.match(app.hud(), /任务 01 \/ 02/);
+  assert.match(app.hud(), /任务甲/);
+  assert.deepEqual(writes(app), []);
+});
+test('任务零号 · 第一条语音确认后创建一次，原 01 顺延，分母只算真实会话', async () => {
+  const app = await pairedQueue();
+  await app.left();
+  await dictate(app, '检查新的项目');
+  assert.deepEqual(writes(app), []);
+  await app.click();
+  expectWrite(app,'create','a','检查新的项目');
+  await app.tick();
+  assert.match(app.hud(), /任务 01 \/ 03/);
+  await app.left();
+  assert.match(app.hud(), /任务 00 \/ 03/);
+  await app.right();
+  await app.right();
+  assert.match(app.hud(), /任务 02 \/ 03/);
+  assert.match(app.hud(), /任务甲/);
+  assert.equal(writes(app).length,1);
+});
+test('任务零号 · 手机从第二个项目新建，取消回原会话，向后浏览回到第一项', async () => {
+  const app=await pairedQueue();
+  await app.right();
+  await app.press('新会话');
+  assert.match(app.hud(), /任务 00 \/ 02/);
+  assert.match(app.hud(), /工程乙/);
+  await app.left();
+  await app.tick();
+  assert.match(app.hud(), /任务乙/);
+  await app.press('新会话');
+  await app.press('下个会话');
+  await app.tick();
+  assert.match(app.hud(), /任务甲/);
+  assert.deepEqual(writes(app), []);
+});
+test('任务零号 · 草稿锁定来源，未支持创建的桥接不会打开空白入口',async()=>{
+  const app=await pairedQueue();
+  await app.type('原会话内容');
+  await app.left();
+  assert.match(app.hud(),/任务甲/);
+  assert.equal(value(app.fields[1].props.bind),'原会话内容');
+  const legacy=await pairedQueue({createAvailable:false});
+  await legacy.left();
+  assert.doesNotMatch(legacy.hud(),/任务 00/);
+  assert.deepEqual(writes(legacy),[]);
+  assert.deepEqual(writes(app),[]);
+});
+test('任务零号 · 新建页手工草稿不会被右转或手机翻页丢弃',async()=>{
+  const app=await pairedQueue();
+  await app.left();
+  await app.type('待确认的新消息');
+  await app.right();
+  await app.press('下个会话');
+  assert.match(app.hud(),/任务 00 \/ 02/);
+  assert.equal(value(app.fields[1].props.bind),'待确认的新消息');
+  assert.deepEqual(writes(app),[]);
+});
+test('任务零号 · 始终手动确认，确认首句前无请求，取消后保留原任务',async()=>{
+  const app=await localHost({saved:gestureSaved(),createAvailable:true,macOutbox:true});
+  samplePitch(app,...Array(18).fill(0));
+  app.config.threads[0].projectLabel='测试项目';
+  await app.press('刷新');
+  await app.left();
+  assert.match(app.hud(),/任务 00 \/ 02/);
+  await localSentence(app);
+  await countFor(app,30);
+  assert.deepEqual(writes(app),[]);
+  await app.left();await app.tick();
+  assert.match(app.hud(),/任务 01 \/ 02/);
+  assert.deepEqual(writes(app),[]);
+});
+test('任务零号 · 歪头从第一项进入空白页，再右歪返回。保持姿势只切换一次',async()=>{
+  const app=await calibrated(true,1,new Map(),true);
+  app.config.threads[0].projectLabel='测试工程';
+  await app.press('刷新');
+  lean(app,14,18);
+  await flush();
+  assert.match(app.hud(),/任务 00 \/ 02/);
+  lean(app,0,24);
+  lean(app,-14,22);
+  await flush();
+  assert.match(app.hud(),/任务 01 \/ 02/);
+  assert.deepEqual(writes(app),[]);
+  assert.equal(app.config.audioSources,undefined);
+});
+
+test('任务零号 · 无法核实项目时保持在原会话，补齐项目后可重试',async()=>{
+  const app=await pairedQueue();
+  app.config.threads[0].projectLabel='';
+  await app.press('刷新');
+  await app.left();
+  assert.doesNotMatch(app.hud(),/任务 00/);
+  app.config.threads[0].projectLabel='测试工程';
+  await app.press('刷新');await app.left();
+  assert.match(app.hud(),/任务 00 \/ 02/);
+  assert.deepEqual(writes(app),[]);
+});
+
+const dualId='2de277c5-c94a-439c-ae7f-67198a61dc34';
+const dualMac={id:dualId,title:'Mac · 同名会话',projectLabel:'Mac · 项目'};
+const dualWin={id:'win:'+dualId,host:'win',title:'Win · 同名会话',projectLabel:'Win · 项目'};
+async function dualReconnect(app){
+  app.drop();
+  const retry=[...app.timeouts].find(([,fn])=>fn.testMs===2000);
+  assert.ok(retry,'等待原配对自动重连');
+  app.timeouts.delete(retry[0]);
+  retry[1]();
+  await flush();
+  await app.reopen();
+}
+async function dualHost(state={}){
+  const app=await localHost({macOutbox:true,createAvailable:true,state});
+  const normal=app.config.intercept;
+  app.config.threads=[{id:'a',title:'Mac · 起始页'},dualWin,dualMac];
+  app.config.intercept=(r,reply)=>{
+    if(r.op==='pair')reply({result:{desktopSpeech:true,delivery:'queue',steerAvailable:true,
+      createAvailable:true,macOutbox:true,questionMenu:true,multiHost:true}});
+    else if(r.op==='deliver'){
+      const entry={operationId:r.operationId,state:'waiting',at:app.config.clock};
+      app.config.voiceState.outbox=[entry];
+      reply({result:{mac:entry}});
+    }else if(r.op==='create')reply({result:{thread:app.config.created,turnId:'created-turn'}});
+    else return normal(r,reply);
+    return true;
+  };
+  app.outgoing=()=>app.requests.filter(r=>['deliver','send','steer','create','answer'].includes(r.op));
+  await dualReconnect(app);
+  await app.right();
+  assert.match(app.hud(),/Win · 同名会话/);
+  return app;
+}
+
+test('双机 · 拨轮区分同名同 ID，眼镜语音在 Mac 转写，确认后投递到 Win',async()=>{
+  const app=await dualHost({task:'running',steerReady:false});
+  assert.ok(app.requests.filter(r=>r.op==='list').every(r=>r.multiHost===true));
+  assert.match(app.hud(),/任务 02 \/ 03/);
+  assert.match(app.hud(),/Win 缓存/);
+  await app.click();
+  assert.match(app.hud(),/Win · 同名会话/);
+  app.feed(spoken(4800));await flush();await app.click();
+  assert.match(app.hud(),/Win · 同名会话/);
+  assert.deepEqual(app.audioActions(),['start','finish']);
+  assert.ok(app.requests.filter(r=>r.op==='speech').every(r=>!r.threadId));
+  assert.deepEqual(app.outgoing(),[]);
+  await app.click();
+  assert.deepEqual(app.outgoing().map(r=>[r.op,r.threadId,r.text,r.confirmed,r.expectedTurnId]),
+    [['deliver',dualWin.id,'整段终稿',true,'turn-a']]);
+  assert.match(popupText(app),/Win 已缓存/);
+  await app.right();
+  assert.match(app.hud(),/Mac · 同名会话/);
+  assert.equal(app.requests.filter(r=>r.op==='read').at(-1).threadId,dualMac.id);
+});
+
+test('双机 · Win 暂时离线不改投 Mac，恢复后按原 ID 归位，也可主动拨轮退出',async()=>{
+  const app=await dualHost();
+  app.config.threads=[dualMac];
+  await app.press('刷新');
+  assert.match(app.hud(),/Win 任务未连接/);
+  assert.match(app.mobile(),/Win 暂无任务/);
+  await app.click();await app.press('新会话');
+  assert.deepEqual(app.audioActions(),[]);
+  assert.deepEqual(app.outgoing(),[]);
+  app.config.threads=[dualWin,dualMac];
+  await app.tick();
+  assert.match(app.hud(),/任务 01 \/ 02/);
+  assert.match(app.hud(),/Win · 同名会话/);
+  app.config.threads=[dualMac];
+  await dualReconnect(app);
+  assert.match(app.hud(),/Win 任务未连接/);
+  await app.right();
+  assert.match(app.hud(),/Mac · 同名会话/);
+  app.config.threads=[dualWin,dualMac];
+  await app.press('刷新');
+  assert.match(app.hud(),/Mac · 同名会话/);
+  assert.deepEqual(app.outgoing(),[]);
+});
+
+test('双机 · 仅返回 Win 时保留上次 Mac 选择，主动切换前不能写入',async()=>{
+  const app=await dualHost();
+  await app.right();
+  app.config.threads=[dualWin];
+  await dualReconnect(app);
+  assert.match(app.hud(),/Mac 任务未连接/);
+  await app.click();await app.type('保留给 Mac');await app.press('发送');await app.left();
+  assert.deepEqual(app.outgoing(),[]);
+  assert.deepEqual(app.audioActions(),[]);
+  app.config.threads=[dualMac,dualWin];
+  await app.tick();
+  assert.match(app.hud(),/Mac · 同名会话/);
+  await app.press('发送');
+  assert.deepEqual(app.outgoing().map(r=>r.threadId),[dualMac.id]);
+});
+
+test('双机 · Win 语音稿断线后保留，不能转投同 ID 的 Mac 或在恢复后自动发送',async()=>{
+  const app=await dualHost();
+  await localSentence(app);
+  app.config.threads=[dualMac];
+  await dualReconnect(app);
+  await app.right();await app.click();await app.press('发送');await countFor(app,20);
+  assert.equal(wakeDraft(app),'整段终稿');
+  assert.deepEqual(app.outgoing(),[]);
+  app.config.threads=[dualMac,dualWin];
+  await app.tick();await countFor(app,20);
+  assert.match(app.hud(),/Win · 同名会话/);
+  assert.deepEqual(app.outgoing(),[]);
+  await app.click();
+  assert.deepEqual(app.outgoing().map(r=>r.threadId),[dualWin.id]);
+});
+
+test('双机 · 00 沿用 Win 项目，新建后只淘汰该电脑第 24 条，另一台完整保留',async()=>{
+  const app=await dualHost();
+  const rest=Array.from({length:23},(_,i)=>[
+    {...dualWin,id:'win:'+i,title:'Win · 任务'+i},
+    {...dualMac,id:String(i),title:'Mac · 任务'+i},
+  ]).flat();
+  app.config.threads=[dualWin,dualMac,...rest];
+  app.config.created={...dualWin,id:'win:created',title:'Win · 新任务'};
+  await app.press('刷新');await app.left();
+  assert.match(app.hud(),/任务 00 \/ 48/);
+  assert.match(app.hud(),/Win · 项目/);
+  await localSentence(app);await countFor(app,10);
+  assert.deepEqual(app.outgoing(),[]);
+  await app.click();
+  assert.deepEqual(app.outgoing().map(r=>[r.op,r.threadId]),[['create',dualWin.id]]);
+  assert.match(app.hud(),/任务 01 \/ 48/);
+  assert.match(app.hud(),/Win · 新任务/);
+  for(let i=0;i<47;i++)await app.right();
+  assert.match(app.hud(),/任务 48 \/ 48/);
+  assert.match(app.hud(),/Mac · 任务22/);
+});
+
+test('双机 · 跨电脑的新建回执不能被当作成功，未知投递回执不重发',async()=>{
+  for(const kind of ['create','deliver']){
+    const app=await dualHost();
+    if(kind==='create'){
+      app.config.created={...dualMac,id:'other'};
+      await app.press('新会话');
+      assert.match(app.hud(),/Win · 项目/);
+    }else{
+      const normal=app.config.intercept;
+      app.config.intercept=(r,reply)=>{
+        if(r.op==='deliver'){reply({error:'Win 响应超时',uncertain:true});return true;}
+        return normal(r,reply);
+      };
+    }
+    await localSentence(app);await app.click();
+    assert.match(popupText(app),/结果待核对/);
+    await app.click();await app.press('发送');await app.tick();await countFor(app,20);
+    assert.deepEqual(app.outgoing().map(r=>[r.op,r.threadId]),[[kind,dualWin.id]]);
+    assert.equal(wakeDraft(app),'整段终稿');
+    assert.ok(app.requests.filter(r=>r.op==='receipt').every(r=>r.threadId===dualWin.id));
+  }
+});
+
+test('双机 · Win 提问保留来源，按下仅收起，不回答也不投递',async()=>{
+  const app=await dualHost();
+  app.config.voiceState={task:'input',prompt:choiceFixture()};
+  await app.tick();
+  assert.match(app.hud(),/Win · /);
+  assert.match(app.hud(),/待 Win 处理/);
+  assert.match(app.hud(),/按下跳过/);
+  await app.click();
+  assert.match(app.hud(),/Win · 同名会话/);
+  assert.deepEqual(app.outgoing(),[]);
+});
+
+test('双机 · 首次仅有 Mac 时提示刷新，手动重连同一台 Mac 后仍保留离线的 Win 目标',async()=>{
+  const saved=new Map([['macDevice.v1',{url:endpoint,certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}]]);
+  const app=await host(saved);
+  app.config.threads=[dualMac];
+  app.config.intercept=(r,reply)=>{
+    if(r.op!=='pair')return false;
+    reply({result:{delivery:'queue',shared:true,multiHost:true}});
+    return true;
+  };
+  await app.reopen();
+  assert.match(app.mobile(),/桥接已共享 · Win 暂无任务/);
+  app.config.threads=[dualMac,dualWin];
+  await app.press('刷新');await app.right();
+  app.config.threads=[dualMac];
+  await app.press('刷新');await app.press('断开');await app.press('重连');await app.reopen();
+  assert.match(app.hud(),/Win 任务未连接/);
+  app.config.threads=[dualMac,dualWin];
+  await app.tick();
+  assert.match(app.hud(),/Win · 同名会话/);
+  assert.deepEqual(writes(app),[]);
+});
+
+function assertHostRow(app,expected,label){
+  for(const [screen,nodes] of [['镜片',app.glasses],['手机',app.phone]]){
+    const badges=nodes.filter(n=>n.kind==='Text' && /^(Mac|WIN)$/.test(value(n.props.str)));
+    assert.deepEqual(badges.map(n=>value(n.props.str)),expected?[expected]:[],screen+' 的独立电脑标识');
+    if(!expected)continue;
+    const row=nodes.find(n=>n.kind==='Row' && n.children.includes(badges[0]));
+    assert.ok(row,screen+' 缺少标识所在行');
+    const texts=row.children.filter(n=>n.kind==='Text').map(n=>value(n.props.str));
+    assert.ok(texts.some(s=>label.test(s)),screen+' 标识应和状态同行');
+    if(screen==='镜片'){
+      const widths=row.children.filter(n=>n.kind==='Text').map(n=>value(n.styles.width));
+      assert.ok(widths.every(w=>w>0) && widths.reduce((a,b)=>a+b,0)<=508,'镜片状态行宽度不得超过 508 px');
+    }
+  }
+}
+
+test('双机 · 状态栏在只看状态和拨轮切换时保留计时并按任务 ID 显示电脑',async()=>{
+  const app=await dualHost({task:'running',timing:{elapsedMs:3723000}});
+  assertHostRow(app,'WIN',/^运行中 01:02:03$/);
+  await app.press('只看状态');
+  await app.right();
+  assertHostRow(app,'Mac',/^运行中 01:02:03$/);
+  assert.match(app.hud(),/任务 03 \/ 03/);
+  app.config.voiceState={task:'completed',timing:{finishedAt:'14:05:06'}};
+  await app.left();
+  assertHostRow(app,'WIN',/^已完成 14:05:06$/);
+  assert.match(app.hud(),/任务 02 \/ 03/);
+});
+
+test('双机 · WIN 代理补回同一轮状态时，手机和镜片自动恢复计时，不把独立进程的快照当作中断',async()=>{
+  const snapshot={status:'interrupted',latestTurnId:'turn-win',steerReady:false,
+    messages:[{role:'Codex',text:'上一条可见回复'}]};
+  const app=await dualHost({...snapshot,task:'unknown'});
+  assertHostRow(app,'WIN',/^状态未知$/);
+  assert.match(app.hud(),/上一条可见回复/);
+  app.config.voiceState={...snapshot,task:'running',timing:{elapsedMs:448000}};
+  await app.tick();
+  assertHostRow(app,'WIN',/^运行中 00:07:28$/);
+  app.config.voiceState={...snapshot,task:'completed',timing:{finishedAt:'11:42:03'}};
+  await app.tick();
+  assertHostRow(app,'WIN',/^已完成 11:42:03$/);
+  assert.equal(app.requests.filter(r=>r.op==='read').at(-1).threadId,dualWin.id);
+  assert.deepEqual(app.outgoing(),[]);
+});
+
+test('双机 · 状态栏在任务 00 跟随新建项目，返回原任务后可切换电脑',async()=>{
+  const app=await dualHost();
+  app.config.threads=[dualWin,dualMac];
+  await app.press('刷新');await app.left();
+  assert.match(app.hud(),/任务 00 \/ 02/);
+  assertHostRow(app,'WIN',/^新建任务$/);
+  await app.right();await app.right();await app.press('新会话');
+  assert.match(app.hud(),/任务 00 \/ 02/);
+  assertHostRow(app,'Mac',/^新建任务$/);
+  assert.deepEqual(app.outgoing(),[]);
+});
+
+test('双机 · 状态栏在远程目标暂时离线时锁定 WIN，桥接断开后清空',async()=>{
+  const app=await dualHost();
+  app.config.threads=[dualMac];
+  await app.press('刷新');
+  assertHostRow(app,'WIN',/任务未连接/);
+  app.config.threads=[dualMac,dualWin];
+  await app.tick();
+  assertHostRow(app,'WIN',/^已完成/);
+  app.drop();await flush();
+  assertHostRow(app,null);
+  assert.deepEqual(app.outgoing(),[]);
+});
+
+test('拨轮灵敏度 · 默认一格，四档可选且重开仍按保存值切换，忽略重复按键',async()=>{
+  const saved=new Map();
+  const app=await localHost({saved});
+  await app.right();assert.match(app.hud(),/任务乙/);
+  for(const n of [2,3,4,1]){
+    await app.press(n+' 格');
+    assert.equal(saved.get('wheelSteps.v1'),n);
+    const fresh=await localHost({saved});
+    const reads=()=>fresh.requests.filter(r=>r.op==='read').length;
+    const before=reads();
+    for(let i=1;i<n;i++){
+      await fresh.right();await fresh.turn(22,'right',true);
+      assert.match(fresh.hud(),/任务甲/);
+      assert.equal(reads(),before);
+    }
+    await fresh.right();assert.match(fresh.hud(),/任务乙/);
+    assert.equal(reads(),before+1);
+    assert.deepEqual(fresh.audioActions(),[]);
+  }
+});
+
+test('拨轮灵敏度 · 反向、超过两秒停顿和换档均从第一格重新累计',async()=>{
+  const app=await dualHost();
+  await app.press('2 格');
+  await app.right();await app.left();assertHostRow(app,'WIN',/^已完成/);
+  app.config.clock+=2001;
+  await app.left();assertHostRow(app,'WIN',/^已完成/);
+  await app.press('3 格');
+  await app.left();await app.left();assertHostRow(app,'WIN',/^已完成/);
+  app.config.clock+=1500;
+  await app.left();assert.match(app.hud(),/任务 01 \/ 03/);
+  assertHostRow(app,'Mac',/^已完成/);
+  assert.deepEqual(app.outgoing(),[]);
+});
+
+test('拨轮灵敏度 · 任务 00 进出各自计格，休眠清空半途进度，手机按钮始终单次切换',async()=>{
+  const app=await dualHost();
+  app.config.threads[0].projectLabel='Mac · 测试项目';
+  await app.press('刷新');
+  await app.press('2 格');
+  await app.press('上个会话');assert.match(app.hud(),/任务 01 \/ 03/);
+  await app.left();await app.press('休眠');await app.left();
+  assert.equal(app.hud(),'');
+  await app.press('唤醒');
+  await app.left();assert.match(app.hud(),/任务 01 \/ 03/);
+  await app.left();assert.match(app.hud(),/任务 00 \/ 03/);
+  await app.right();assert.match(app.hud(),/任务 00 \/ 03/);
+  await app.right();assert.match(app.hud(),/任务 01 \/ 03/);
+  await app.press('下个会话');assertHostRow(app,'WIN',/^已完成/);
+  assert.deepEqual(app.outgoing(),[]);assert.deepEqual(app.audioActions(),[]);
+});
+
+test('拨轮灵敏度 · 按下立刻录音且清空残余格数，录音和终稿左转一格立即取消',async()=>{
+  const app=await dualHost();
+  await app.press('2 格');
+  await app.right();await app.click();
+  assert.deepEqual(app.audioActions(),['start']);
+  await app.left();assert.deepEqual(app.audioActions(),['start','cancel']);
+  await app.right();assertHostRow(app,'WIN',/^已完成/);
+  await app.right();assertHostRow(app,'Mac',/^已完成/);
+  await localSentence(app);assert.equal(wakeDraft(app),'整段终稿');
+  await app.left();assert.equal(wakeDraft(app),'');
+  assert.match(app.hud(),/任务 03 \/ 03/);
+  await app.left();assert.match(app.hud(),/任务 03 \/ 03/);
+  await app.left();assertHostRow(app,'WIN',/^已完成/);
+  assert.deepEqual(app.outgoing(),[]);
+});
+
+test('拨轮灵敏度 · 四格模式下校准只需各一次，厂商按键沿用档位，歪头仍一次切换',async()=>{
+  const saved=new Map(),app=await localHost({saved});
+  await app.press('4 格');await app.press('校准拨轮');
+  for(const code of [80,81,82])await app.turn(code);
+  assert.deepEqual([...saved.get('wheel')],['80/','81/','82/']);
+  for(let i=0;i<3;i++)await app.turn(81);
+  assert.match(app.hud(),/任务甲/);
+  await app.turn(81);assert.match(app.hud(),/任务乙/);
+  const tilt=await calibrated(true,1,new Map(),true);
+  await tilt.press('4 格');
+  lean(tilt,-14,18);await flush();
+  assert.match(tilt.hud(),/任务乙/);
+  assert.deepEqual(app.audioActions(),[]);assert.deepEqual(writes(tilt),[]);
+});
+
+test('拨轮灵敏度 · 同向连续计数排除重复事件，停顿后从一开始',async()=>{
+  const app=await dualHost();
+  await app.press('4 格');
+  await app.right();await app.turn(22,'right',true);await app.right();
+  assert.match(app.mobile(),/右转 · 连续 2 格/);
+  assertHostRow(app,'WIN',/^已完成/);
+  await app.left();assert.match(app.mobile(),/左转 · 连续 1 格/);
+  await app.left();await app.left();await app.left();
+  assert.match(app.mobile(),/左转 · 连续 4 格/);
+  assert.match(app.hud(),/任务 01 \/ 03/);
+  app.config.clock+=2001;await app.left();
+  assert.match(app.mobile(),/左转 · 连续 1 格/);
+  assert.match(app.hud(),/任务 01 \/ 03/);
+});
+
+async function fastDialHost(saved=new Map()){
+  const app=await localHost({saved,createAvailable:true,macOutbox:true});
+  app.config.threads=Array.from({length:12},(_,i)=>{
+    const host=i%2?'Win':'Mac';
+    return {id:i===0?'a':(i%2?'win:':'')+'dial-'+(i+1),title:host+' · 会话'+(i+1),projectLabel:host+' · 示例项目'};
+  });
+  await app.press('刷新');
+  app.dial=async(direction,ms=100)=>{
+    app.config.clock+=ms;
+    await app[direction]();
+  };
+  app.atTask=n=>{
+    assert.ok(app.hud().includes('任务 '+String(n).padStart(2,'0')+' / 12'),app.hud());
+    if(n)assertHostRow(app,n%2?'Mac':'WIN',/./);
+  };
+  app.atTask(1);
+  return app;
+}
+
+test('快拨加速 · 首格和反向逐个，连续同向 300 毫秒跳三项，301 毫秒回到逐个',async()=>{
+  const app=await fastDialHost();
+  await app.dial('right');app.atTask(2);
+  await app.dial('right',300);app.atTask(5);
+  await app.dial('right');app.atTask(8);
+  await app.dial('right',301);app.atTask(9);
+  await app.dial('left');app.atTask(8);
+  await app.dial('left');app.atTask(5);
+  await app.dial('right');app.atTask(6);
+  assert.deepEqual(writes(app),[]);
+});
+
+test('快拨加速 · 首尾截停不循环，快速左拨不能误入 00，停稳后单格可以进入',async()=>{
+  const app=await fastDialHost();
+  for(const n of [2,5,8,11,12,12]){await app.dial('right');app.atTask(n);}
+  for(const n of [11,8,5,2,1,1,1]){await app.dial('left');app.atTask(n);}
+  await app.dial('left',301);app.atTask(0);
+  assert.match(app.hud(),/示例项目/);
+  await app.dial('right');app.atTask(1);
+  assert.deepEqual(writes(app),[]);
+  assert.deepEqual(app.audioActions(),[]);
+});
+
+test('快拨加速 · 快档覆盖多格慢档，二三五项和不加速重开后均生效',async()=>{
+  for(const jump of [2,3,5,1]){
+    const saved=new Map();
+    const setup=await fastDialHost(saved);
+    await setup.press('4 格');
+    await setup.press(jump===1?'不加速':'跳 '+jump+' 个');
+    const app=await fastDialHost(saved);
+    await app.dial('right');app.atTask(2);
+    await app.dial('right');app.atTask(2+jump);
+    await app.dial('right',600);app.atTask(3+jump);
+    await app.press('2 格');
+    await app.dial('right');app.atTask(3+jump);
+    await app.dial('right');app.atTask(4+jump);
+  }
+});
+
+test('快拨加速 · 手机切换和休眠均中止加速，录音与草稿仍然一格取消',async()=>{
+  const app=await fastDialHost();
+  await app.dial('right');await app.dial('right');app.atTask(5);
+  await app.press('下个会话');app.atTask(6);
+  await app.dial('right');app.atTask(7);
+  await app.press('休眠');await app.dial('right');assert.equal(app.hud(),'');
+  await app.press('唤醒');await app.dial('right');app.atTask(8);
+  await app.click();await app.dial('left');app.atTask(8);
+  assert.deepEqual(app.audioActions(),['start','cancel']);
+  await localSentence(app);assert.equal(wakeDraft(app),'整段终稿');
+  await app.dial('left');assert.equal(wakeDraft(app),'');app.atTask(8);
+  await app.dial('left');app.atTask(7);
+  assert.deepEqual(writes(app),[]);
+});
+
+test('快拨加速 · 跳过的会话不读取，前两项回执倒序到达不会改写最后的目标',async()=>{
+  const app=await fastDialHost();
+  const pending=[];
+  const normal=app.config.intercept;
+  app.config.intercept=(r,reply)=>{
+    if(r.op!=='read')return normal(r,reply);
+    pending.push({id:r.threadId,reply});return true;
+  };
+  for(const n of [2,5,8]){await app.dial('right');app.atTask(n);}
+  assert.deepEqual(pending.map(p=>p.id),['win:dial-2','dial-5','win:dial-8']);
+  for(const item of pending.reverse()){
+    item.reply({result:{task:'completed',messages:[{role:'Codex',text:'来自'+item.id}]}});
+    await flush();app.atTask(8);
+    const text=app.hud().replace(/\n/g,'');
+    assert.match(text,/来自win:dial-8/);
+    assert.doesNotMatch(text,/来自win:dial-2|来自dial-5/);
+  }
+  assert.deepEqual(writes(app),[]);
+});
+
+async function recoveringMac(state={}){
+  const app=await localHost({state,macOutbox:true});
+  const normal=app.config.intercept;
+  app.config.threads=[
+    {id:'a',title:'Mac · 当前项目',updatedAt:80},
+    {id:'b',title:'Mac · 其他项目',updatedAt:60},
+  ];
+  const pending=[];
+  app.config.intercept=(r,reply)=>{
+    if(r.op==='pair')reply({result:{multiHost:true,winRecovery:true,desktopSpeech:true,
+      delivery:'queue',steerAvailable:true,macOutbox:true,questionMenu:true}});
+    else if(r.op==='list' && r.recoverWindows)pending.push(reply);
+    else return normal(r,reply);
+    return true;
+  };
+  await dualReconnect(app);
+  assert.match(app.hud(),/Mac · 当前项目/);
+  app.later=async ms=>{app.config.clock+=ms;await app.tick();};
+  app.probes=()=>app.requests.filter(r=>r.op==='list' && r.recoverWindows===true);
+  app.restoreWin=()=>pending.shift()({result:[{...dualWin,updatedAt:100}]});
+  app.emptyWin=()=>pending.shift()({result:[]});
+  app.submissions=()=>app.requests.filter(r=>['deliver','send','steer','create','answer'].includes(r.op));
+  return app;
+}
+
+test('双机恢复 · 10 秒后只补 Windows，合并有序且不打断 Mac 正文翻页',async()=>{
+  const app=await recoveringMac({messages:[{role:'Codex',text:'甲'.repeat(100)+'乙'.repeat(100)+'丙'.repeat(100)}]});
+  await app.press('后页');
+  const body=lensLines(app);
+  assert.match(app.hud(),/2 \/ \d+/);
+  await app.later(5000);assert.equal(app.probes().length,0);
+  await app.later(5000);assert.equal(app.probes().length,1);
+  assert.equal(app.probes()[0].multiHost,true);
+  await app.later(5000);assert.equal(app.probes().length,1);
+  app.restoreWin();await flush();
+  assert.match(app.hud(),/任务 02 \/ 03/);
+  assert.match(app.hud(),/Mac · 当前项目/);
+  assert.match(app.hud(),/2 \/ \d+/);
+  assert.deepEqual(lensLines(app),body);
+  await app.later(60000);assert.equal(app.probes().length,1);
+  assert.equal(app.requests.filter(r=>r.op==='read').at(-1).threadId,'a');
+  await app.left();assert.match(app.hud(),/Win · 同名会话/);
+  assert.equal(app.requests.filter(r=>r.op==='read').at(-1).threadId,dualWin.id);
+  assert.deepEqual(app.submissions(),[]);
+});
+
+test('双机恢复 · 空结果保留 Mac 任务，退避后才重试，成功后停止补拉',async()=>{
+  const app=await recoveringMac();
+  await app.later(10000);assert.equal(app.probes().length,1);
+  app.emptyWin();await flush();
+  assert.match(app.hud(),/任务 01 \/ 02/);
+  await app.later(15000);assert.equal(app.probes().length,1);
+  await app.later(5000);assert.equal(app.probes().length,2);
+  app.restoreWin();await flush();
+  assert.match(app.hud(),/任务 02 \/ 03/);
+  await app.later(60000);assert.equal(app.probes().length,2);
+  assert.deepEqual(app.submissions(),[]);
+});
+
+test('双机恢复 · 录音、草稿及只读提问中的轮询不会补拉或投递',async()=>{
+  for(const phase of ['record','draft','question']){
+    const app=await recoveringMac();
+    if(phase==='record')await app.click();
+    if(phase==='draft')await app.type('保留我的草稿');
+    if(phase==='question'){
+      app.config.voiceState={task:'input',prompt:choiceFixture()};
+      await app.tick();
+      assert.match(app.hud(),/选哪个方案/);
+    }
+    await app.later(10000);
+    assert.equal(app.probes().length,0,phase);
+    if(phase==='record')assert.deepEqual(app.audioActions(),['start']);
+    if(phase==='draft')assert.equal(wakeDraft(app),'保留我的草稿');
+    if(phase==='question')assert.match(app.hud(),/选哪个方案/);
+    assert.deepEqual(app.submissions(),[]);
+  }
+});
+
+test('双机恢复 · 旧连接补拉的迟到响应不得改写新连接',async()=>{
+  const app=await recoveringMac();
+  await app.later(10000);assert.equal(app.probes().length,1);
+  await dualReconnect(app);
+  app.restoreWin();await flush();
+  assert.match(app.hud(),/任务 01 \/ 02/);
+  assert.match(app.hud(),/Mac · 当前项目/);
+  assert.doesNotMatch(app.hud(),/Win · 同名会话/);
+  assert.deepEqual(app.submissions(),[]);
+});
+
+test('双机恢复 · 补拉期间转到其他会话，旧结果暂缓合并且下轮保留新选择',async()=>{
+  const app=await recoveringMac();
+  await app.later(10000);assert.equal(app.probes().length,1);
+  await app.right();assert.match(app.hud(),/Mac · 其他项目/);
+  app.restoreWin();await flush();
+  assert.match(app.hud(),/任务 02 \/ 02/);
+  await app.later(20000);assert.equal(app.probes().length,2);
+  app.restoreWin();await flush();
+  assert.match(app.hud(),/任务 03 \/ 03/);
+  assert.match(app.hud(),/Mac · 其他项目/);
+  assert.equal(app.requests.filter(r=>r.op==='read').at(-1).threadId,'b');
+  assert.deepEqual(app.submissions(),[]);
+});
+
+test('上架 · 镜片所有文字、通知和隐藏层遵守单色、透明底、兼容字号',async()=>{
+ const app=await paired();
+ const nodes=app.glasses.filter(n=>n.kind==='Text');
+ assert.equal(nodes.length,12);
+ for(const n of nodes){
+   assert.equal(value(n.styles.textColor),0x44ff66);
+   assert.equal(n.styles.backgroundColor.argb,0);
+   assert.ok([16,18,20,22,24,26,28,30,32].includes(value(n.styles.fontSize)));
+   assert.equal(n.props.maxLines,1);
+ }
+ assert.equal(value(nodes.at(-1).styles.fontSize),22);
+ assert.ok(app.phone.filter(n=>n.kind==='Text').some(n=>value(n.styles.textColor)!==0x44ff66));
+});
+
+test('上架 · 相机或剪贴板拒绝均可降级到手动配对，不主动连接',async()=>{
+ const app=await host(new Map(),undefined,{scanDenied:true,pasteDenied:true});
+ await app.press('扫码配对');assert.match(app.mobile(),/相机未授权.*手动输入/);
+ await app.press('粘贴配对');assert.match(app.mobile(),/剪贴板不可用.*手动输入/);
+ assert.deepEqual(app.connections,[]);
+ app.fields[0].props.bind.set(pairing);
+ await app.press('配对');await app.reopen();
+ assert.deepEqual(app.connections,[endpoint]);
+});
+
+test('上架 · 确认窗口内不能用按键误发，取消、内容变化和切后台均不清空',async()=>{
+ const app=await paired();
+ await app.type('保留这个草稿');await app.press('清空');
+ assert.equal(app.config.modal.bind.get(),true);
+ await app.click();await app.left();
+ assert.deepEqual(writes(app),[]);
+ assert.equal(value(app.fields[1].props.bind),'保留这个草稿');
+ await app.press('取消');
+ assert.equal(value(app.fields[1].props.bind),'保留这个草稿');
+ await app.press('清空');await app.type('新编辑');await app.press('确认删除');
+ assert.equal(value(app.fields[1].props.bind),'新编辑');
+ await app.press('清空');app.config.visibility({target:'phone',visible:false});
+ assert.equal(app.config.modal.bind.get(),false);
+ assert.equal(value(app.fields[1].props.bind),'新编辑');
+ await app.press('清空');await app.press('确认删除');
+ assert.equal(value(app.fields[1].props.bind),'');
+});
+
+for(const remote of ['success','error','offline'])test('上架 · 忘记配对明确确认，区分本地与远端撤销 '+remote,async()=>{
+ const saved=new Map([['macDevice.v1',{url:endpoint,certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}]]);
+ const app=await host(saved);
+ app.config.intercept=(r,reply)=>{
+  if(r.op!=='forgetDevice')return false;
+  reply(remote==='success'?{result:{ok:true}}:{error:'暂时不可用'});return true;
+ };
+ await app.reopen();
+ if(remote==='offline')await app.press('断开');
+ await app.type('保留草稿');
+ await app.press('忘记配对');
+ assert.equal(saved.has('macDevice.v1'),true);
+ assert.equal(app.requests.some(r=>r.op==='forgetDevice'),false);
+ await app.press('取消');
+ assert.equal(value(app.fields[1].props.bind),'保留草稿');
+ await app.press('忘记配对');await app.press('确认删除');await flush();
+ assert.equal(saved.has('macDevice.v1'),false);
+ assert.equal(value(app.fields[1].props.bind),'');
+ assert.equal(app.requests.filter(r=>r.op==='forgetDevice').length,remote==='offline'?0:1);
+ assert.equal(app.config.revocations,1);
+ assert.match(app.mobile(),remote==='success'?/Mac 已撤销授权/:/撤销未确认/);
+});
+
+for(const localMic of [true,false])test('上架 · 首次开麦先告知，取消和重复点按不会采集，确认后仅用眼镜 '+(localMic?'Mac':'雷鸟'),async()=>{
+ const saved=new Map(),app=await host(saved,undefined,{localMic,clock:100000,firstAudioNotice:true});
+ app.config.intercept=(r,reply)=>{
+  if(r.op==='pair')reply({result:{delivery:'queue',desktopSpeech:true}});
+  else if(r.op==='speech')reply({result:{ok:true,continuous:true}});
+  else return false;return true;
+ };
+ const noCapture=()=>{assert.equal(app.starts.length,0);assert.equal(app.requests.some(r=>r.op==='speech'),false);assert.equal(app.config.audioSources,undefined);};
+ await app.connect();
+ await app.click();noCapture();assert.match(app.hud(),localMic?/音频传至 Mac/:/雷鸟转写可能联网/);
+ await app.click();noCapture();
+ await app.left();noCapture();assert.match(app.hud(),/未录音/);
+ await app.click();app.config.clock+=16000;await app.click();noCapture();
+ app.config.clock+=500;await app.click();await flush();
+ assert.equal(saved.get(localMic?'macAudioNotice.v1':'rayAudioNotice.v1'),localMic?'1'.repeat(64):true);
+ assert.ok(!saved.has(localMic?'rayAudioNotice.v1':'macAudioNotice.v1'));
+ if(localMic)assert.deepEqual(Array.from(app.config.audioSources,s=>s.kind),['glasses']);
+ else assert.deepEqual(app.starts,['glasses']);
+ await app.left();assert.deepEqual(writes(app),[]);
+});
+
+test('镜片隐私 · 敏感格式整项隐藏，手机正文及查看原文不变，普通数值不受影响',async()=>{
+ const app=await reading29('测量 500 mV，输出 1.5 V');
+ for(const text of ['密码是短串','验\n证码 ８３２６','OTP 3912','配对码为四位','API_KEY=q4','密钥是红色',
+   'Authorization: Bearer abcd','test.user+qa@example.org','138 0000 1234','11010119900101002X',
+   '4111-1111-1111-1111','一三八零零零零一二三四','qvJ2D_xLuQ5Ma9H43rTagisM','qvJ2D_xLuQ5M\n  a9H43rTagisM','7681','wss://10.0.0.1/path']){
+   app.config.value=text;await app.tick();
+   assert.deepEqual(lensLines(app),['内容已遮蔽','请在手机核对','',''],text);
+   await app.press('查看原文');assert.ok(app.mobile().includes(text.replace(/\s+/gu,' ')),text);await app.press('返回正文');
+ }
+ app.config.value='测量 500 mV，输出 1.5 V，时间 2026-12-29 12:33:05';await app.tick();
+ assert.match(lensLines(app).join(''),/500 mV，输出 1.5 V/);
+});
+test('镜片隐私 · 邮箱跨页、改字号及查看手机原文时都不露首尾',async()=>{
+ const app=await reading29('甲'.repeat(97)+'sample-user@example.org'+'乙'.repeat(110));
+ for(let i=0;i<3;i++){
+   if(i)await app.press('后页');
+   assert.match(app.hud(),/请在手机核对/);
+   assert.doesNotMatch(lensLines(app).join(''),/sample|example|user|org|甲|乙/);
+ }
+ await app.press('眼镜');await app.press('22 px');
+ assert.match(app.hud(),/请在手机核对/);assert.doesNotMatch(app.hud(),/example|user|org/);
+});
+test('镜片隐私 · 流式前缀先于裁切及合并检测，确认仍提交完整终稿',async()=>{
+ const app=await wakeHost(),draftText='这个密码是银杏松柏';
+ await app.click();phraseEvent(app,'密钥'+ '甲'.repeat(145)+'银杏松柏');
+ await transitionFire(app,100);
+ assert.match(app.hud(),/请在手机核对/);assert.doesNotMatch(app.hud(),/银杏松柏/);
+ assert.match(app.mobile(),/银杏松柏/);
+ phraseEvent(app,'银杏松柏',{revision:2});await transitionFire(app,100);
+ assert.doesNotMatch(app.hud(),/银杏松柏/);assert.match(app.mobile(),/银杏松柏/);
+ await wakeSay(app,draftText);assert.equal(wakeDraft(app),draftText);
+ assert.doesNotMatch(app.hud(),/银杏松柏/);assert.match(app.hud(),/草稿已遮蔽/);
+ wakeNoSend(app);await app.click();expectWrite(app,'send','a',draftText);
+});
+test('镜片隐私 · 提问全页遮蔽，手机显示原始选项，转动不会漏出第二页',async()=>{
+ const q=choiceFixture();
+ q.questions[0]={title:'今天如何处理',options:['栗子','月亮','测试用户 qa@example.org','银杏松柏']};
+ const app=await choiceHost(q);
+ assert.match(app.hud(),/请在手机核对/);assert.doesNotMatch(app.hud(),/栗子|月亮|测试用户|example/);
+ assert.match(app.mobile(),/栗子/);
+ await app.right();assert.doesNotMatch(app.hud(),/example|银杏松柏/);assert.match(app.mobile(),/银杏松柏/);
+ await app.click();assert.deepEqual(answersSent(app),[]);
+});
+test('镜片隐私 · 任务标题及完成条先检查再截断，手机标题保持原样',async()=>{
+ const app=await wakeHost({task:'running',connect:false});
+ app.config.threads[0].title='只显示在手机上的项目名称，邮箱 qa@example.org';
+ await app.connect();assert.match(app.mobile(),/qa@example.org/);
+ assert.doesNotMatch(app.hud(),/项目名称|example/);
+ app.config.task='completed';await app.tick();
+ assert.match(notice(app),/完成：.*请在手机核对/);assert.doesNotMatch(notice(app),/项目名称|example/);
+});
+test('镜片隐私 · 录音期间新回复、提问及 Mac 预览均独立遮蔽',async()=>{
+ const app=await localHost({task:'running',real:async r=>r.action==='start'?{ok:true,continuous:true}:{ok:true,partial:'口令是松子'}});
+ await app.click();app.feed(spoken(4800));await flush();await transitionFire(app,100);
+ assert.match(app.hud(),/请在手机核对/);assert.match(app.mobile(),/口令是松子/);
+ app.config.voiceState={messages:[{role:'Codex',text:'银杏松柏'.repeat(6)+' OTP 1882'}]};await app.tick();
+ assert.doesNotMatch(app.hud(),/松子|银杏松柏|1882/);
+ app.config.voiceState={task:'input',prompt:{...choiceFixture(),questions:[{title:'红豆花生'.repeat(6)+' Token: wtwo',options:['安全']}]}};await app.tick();
+ assert.doesNotMatch(app.hud(),/松子|红豆花生|wtwo/);await app.left();assert.deepEqual(writes(app),[]);
+});
+test('镜片隐私 · 回执使用完整任务名判定，手机照常显示，提示到期后两端清空',async()=>{
+ const app=await queuedHost();
+ app.config.threads[0].title='松子栗子花生测试项目名称 qa@example.org';
+ await app.press('刷新');assert.match(app.mobile(),/松子栗子/);
+ await localSentence(app);await app.click();
+ const id=writes(app)[0].operationId;
+ await transitionFire(app,4000);
+ app.config.voiceState={latestTurnId:'b',recentTurns:[{id:'b',userClientIds:[id]}]};await app.tick();
+ assert.match(popupText(app),/发送成功.*请在手机核对/);assert.doesNotMatch(app.hud(),/松子栗子/);
+ assert.match(app.mobile(),/发送成功 · 松子栗子/);
+ await transitionFire(app,4000);assert.equal(popupText(app),'');assert.doesNotMatch(app.mobile(),/发送成功/);
+});
+test('镜片隐私 · 返回的异常状态和错误详情不透传到镜片',async()=>{
+ const app=await host();
+ app.config.timing={finishedAt:'qa@example.org'};await app.connect();
+ assert.match(app.mobile(),/qa@example\.org/);assert.doesNotMatch(app.hud(),/example/);
+ app.config.intercept=(r,reply)=>{if(r.op==='read'){reply({error:'OTP: 4392'});return true;}};
+ await app.tick();assert.match(app.mobile(),/4392/);assert.doesNotMatch(app.hud(),/4392/);
+});
+
+for(const grant of ['refuse','timeout'])test('上架 · Mac 无响应时先清本机，宿主授权撤销异常单独提示 '+grant,async()=>{
+ const saved=new Map([['macDevice.v1',{url:endpoint,certificateSha256:'a'.repeat(64),device:'d'.repeat(43)}],
+   ['macAudioNotice.v1','a'.repeat(64)],['pendingSpeech.v1',{text:'无效旧草稿'}]]);
+ const app=await host(saved,undefined,{clock:100000});
+ let finish,late;
+ app.config.intercept=(r,reply)=>{if(r.op==='forgetDevice'){late=reply;return true;}return false;};
+ app.config.onRevoke=async()=>{if(grant==='refuse')throw Error('denied');await new Promise(res=>{finish=res;});};
+ await app.reopen();
+ await app.press('忘记配对');await app.press('确认删除');
+ for(const key of ['macDevice.v1','pendingSpeech.v1','macAudioNotice.v1'])assert.equal(saved.has(key),false,key);
+ assert.equal(app.config.revocations,undefined);
+ await transitionFire(app,3000);
+ assert.equal(app.config.revocations,1);
+ if(grant==='timeout')await transitionFire(app,3000);
+ assert.match(app.mobile(),/本机已忘记.*Mac 撤销未确认.*雷鸟 AI 核对连接授权/);
+ await app.connect();assert.match(app.hud(),/任务甲/);
+ finish?.();late({result:{ok:true}});await flush();
+ assert.doesNotMatch(app.mobile(),/Mac 已撤销授权/);
+ assert.match(app.hud(),/任务甲/);assert.deepEqual(writes(app),[]);
+});
+
+for(const prior of [true,'2'.repeat(64)])test('上架 · 换绑后不继承旧版或其他 Mac 录音确认 '+typeof prior,async()=>{
+ const saved=new Map([['macAudioNotice.v1',prior]]);
+ const app=await host(saved,undefined,{clock:100000,localMic:true,firstAudioNotice:true});
+ app.config.intercept=(r,reply)=>{if(r.op!=='pair')return false;reply({result:{delivery:'queue',desktopSpeech:true}});return true;};
+ await app.connect();await app.click();
+ assert.match(app.hud(),/眼镜音频传至 Mac/);assert.equal(app.config.audioSources,undefined);
+ assert.equal(app.requests.some(r=>r.op==='speech'),false);await app.left();
 });

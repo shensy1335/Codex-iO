@@ -90,4 +90,4 @@ const unpack=(...args)=>execFileSync('/usr/bin/unzip',args,{cwd:dest,encoding:'u
 const entries=unpack('-Z1','build/mac.rpk').trim().split('\n')
 if(entries.filter(f=>/\.[cm]?js$/i.test(f)).join(',')!=='main.js')throw Error('Unexpected script entries')
 verifySpeech([['main.js',unpack('-p','build/mac.rpk','main.js')]],true)
-await copyFile(dest+'/build/mac.rpk','build/Codex-iO-Mac-0.2.31.rpk')
+await copyFile(dest+'/build/mac.rpk','build/Codex-iO-Mac-0.2.40.rpk')
